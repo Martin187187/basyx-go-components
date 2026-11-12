@@ -1,0 +1,13 @@
+services:
+  db:
+    extends:
+      file: ../../../../examples/BaSyxRLSPVExample/compose.yaml
+      service: db
+  configuration:
+    extends:
+      file: ../../../../examples/BaSyxRLSPVExample/compose.yaml
+      service: configuration
+  seed:
+    extends:
+      file: ../../../../examples/BaSyxRLSPVExample/compose.yaml
+      service: seed

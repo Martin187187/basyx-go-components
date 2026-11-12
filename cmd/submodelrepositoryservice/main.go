@@ -73,6 +73,13 @@ func runServer(ctx context.Context, configPath string) error {
 		return err
 	}
 	defer telemetryRuntime.Shutdown(ctx)
+	enabled, err := databaseAuthorizationEnabled()
+	if err != nil {
+		return err
+	}
+	if enabled {
+		return runDatabaseAuthorizedServer(ctx, cfg)
+	}
 
 	if err := commonmodel.SetVerificationMode(cfg.Server.StrictVerification); err != nil {
 		return err

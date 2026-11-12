@@ -1,0 +1,92 @@
+{
+  "realm": "rls-pv",
+  "enabled": true,
+  "sslRequired": "none",
+  "clients": [
+    {
+      "clientId": "rls-pv",
+      "enabled": true,
+      "publicClient": true,
+      "directAccessGrantsEnabled": true,
+      "standardFlowEnabled": false,
+      "protocol": "openid-connect",
+      "protocolMappers": [
+        {
+          "name": "rls-pv-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.client.audience": "rls-pv",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "id": "alice",
+      "username": "alice",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "alice",
+      "lastName": "Demo",
+      "email": "alice@example.invalid",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "demo-only",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "id": "bob",
+      "username": "bob",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "bob",
+      "lastName": "Demo",
+      "email": "bob@example.invalid",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "demo-only",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "id": "mallory",
+      "username": "mallory",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "mallory",
+      "lastName": "Demo",
+      "email": "mallory@example.invalid",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "demo-only",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "id": "carol",
+      "username": "carol",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "carol",
+      "lastName": "Demo",
+      "email": "carol@example.invalid",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "demo-only",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}
