@@ -93,6 +93,7 @@ func runServer(ctx context.Context, configPath string) error {
 	if err := commonmodel.SetVerificationMode(cfg.Server.StrictVerification); err != nil {
 		return err
 	}
+	commonmodel.SetSupportsSingularSupplementalSemanticId(cfg.General.SupportsSingularSupplementalSemanticId)
 	history.Configure(history.Config{
 		Mode:                 cfg.History.Mode,
 		RetentionDays:        cfg.History.RetentionDays,
@@ -101,6 +102,12 @@ func runServer(ctx context.Context, configPath string) error {
 		AuditIdentityMode:    cfg.History.AuditIdentityMode,
 	})
 	history.AddServiceProfiles(common.AASRepositoryHistoryServiceProfile, common.SubmodelRepositoryHistoryServiceProfile)
+	// AAS Environment Service always enables discovery integration.
+	cfg.General.DiscoveryIntegration = true
+
+	if cfg.PolicyEnforcementEnabled {
+		return aasenvironment.RunProtectedRepository(ctx, cfg, aasenvironment.EnvironmentServiceName)
+	}
 	if err = history.ConfigureEvidence(ctx, cfg.History.Evidence); err != nil {
 		return err
 	}
@@ -113,10 +120,6 @@ func runServer(ctx context.Context, configPath string) error {
 	if err != nil {
 		return err
 	}
-	commonmodel.SetSupportsSingularSupplementalSemanticId(cfg.General.SupportsSingularSupplementalSemanticId)
-
-	// AAS Environment Service always enables discovery integration.
-	cfg.General.DiscoveryIntegration = true
 
 	r := chi.NewRouter()
 	r.Use(common.ConfigMiddleware(cfg))
@@ -356,7 +359,7 @@ func openSharedDatabase(
 	ctx context.Context,
 	cfg *common.Config,
 ) (*common.PostgresPools, *asyncjob.Manager, *asyncjob.Manager, error) {
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "aasenvironmentservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg, "aasenvironmentservice", common.CURRENT_DATABASE_VERSION)
 	if err != nil {
 		return nil, nil, nil, err
 	}

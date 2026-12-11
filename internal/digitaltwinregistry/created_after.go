@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/descriptors"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 )
 
@@ -75,4 +76,14 @@ func CreatedAfterFromContext(ctx context.Context) (*time.Time, error) {
 		return nil, nil
 	}
 	return val.value, val.err
+}
+
+// ProtectedCreatedAfterMiddleware sends the parsed DTR cutoff to the fixed descriptor reader.
+func ProtectedCreatedAfterMiddleware(next http.Handler) http.Handler {
+	return CreatedAfterMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if after, _ := CreatedAfterFromContext(r.Context()); after != nil {
+			r = r.WithContext(descriptors.WithAASDescriptorCreatedAfter(r.Context(), *after))
+		}
+		next.ServeHTTP(w, r)
+	}))
 }

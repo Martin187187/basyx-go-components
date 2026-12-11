@@ -44,11 +44,45 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
+	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
 	"github.com/eclipse-basyx/basyx-go-components/internal/registrysync"
 	smregistrydb "github.com/eclipse-basyx/basyx-go-components/internal/smregistry/persistence"
 	submodelrepositorydb "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence"
 	submodelqueries "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/queries"
 )
+
+func TestDPPMutationContextKeepsWriteAuthorization(t *testing.T) {
+	for _, scoped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("scoped=%t", scoped), func(t *testing.T) {
+			ctx := common.ContextWithConfig(t.Context(), &common.Config{PolicyEnforcementEnabled: scoped})
+			deny := false
+			row := grammar.LogicalExpression{Boolean: &deny}
+			filter := &auth.QueryFilter{
+				Formula:         &row,
+				FormulasByRight: map[grammar.RightsEnum]grammar.LogicalExpression{grammar.RightsEnumUPDATE: row},
+				Filters:         auth.FragmentFilters{"$sme.energyClass": auth.NewFragmentFilterPredicate(row, false)},
+			}
+			ctx = auth.WithQueryFilter(ctx, filter)
+			scope := auth.NewReBACGrantSet(grammar.RightsEnumUPDATE)
+			require.NoError(t, scope.AllowSubmodelElement("73249d2a-6eea-4da7-8b74-0d7705ee9d05", "dimensions.widthMm", grammar.RightsEnumUPDATE))
+			ctx = auth.WithReBACGrants(ctx, scope)
+
+			mutation, err := dppMutationContext(ctx)
+			require.NoError(t, err)
+			active := auth.GetQueryFilter(mutation)
+			require.Equal(t, filter.Formula, active.Formula)
+			require.Equal(t, filter.FormulasByRight, active.FormulasByRight)
+			require.Same(t, auth.ReBACGrantsFromContext(ctx), auth.ReBACGrantsFromContext(mutation))
+			require.Contains(t, auth.GetQueryFilter(ctx).Filters, grammar.FragmentStringPattern("$sme.energyClass"))
+			if scoped {
+				require.Empty(t, active.Filters)
+			} else {
+				require.Same(t, filter, active)
+			}
+		})
+	}
+}
 
 func TestNewDPPRepositoryServiceWithRegistrySyncFlagCombinations(t *testing.T) {
 	tests := []struct {

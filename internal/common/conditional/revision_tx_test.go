@@ -65,6 +65,47 @@ func requestContext(method string, target *ResourceRef, header http.Header, requ
 	return context.WithValue(context.Background(), stateContextKey{}, state), state
 }
 
+func TestProtectedDeleteChecksPreconditionsBeforeRemovingRows(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tag      string
+		required bool
+		want     []bool
+		errCheck func(error) bool
+	}{
+		{"unconditional", "", false, []bool{true}, nil},
+		{"valid tag", ConcurrencyETag(submodelA, 7), true, []bool{false, true}, nil},
+		{"stale tag", ConcurrencyETag(submodelA, 6), true, []bool{false}, IsPreconditionFailed},
+		{"required tag", "", true, []bool{false}, IsPreconditionRequired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, mock := newMockTx(t)
+			headers := make(http.Header)
+			if tc.tag != "" {
+				headers.Set("If-Match", tc.tag)
+			}
+			ctx, _ := requestContext(http.MethodDelete, &submodelA, headers, tc.required)
+			if tc.errCheck != nil {
+				mock.ExpectRollback()
+			} else {
+				mock.ExpectCommit()
+			}
+			var called []bool
+			err := CommitProtectedDelete(ctx, tx, submodelA, func(remove bool) (int64, error) {
+				called = append(called, remove)
+				return 7, nil
+			})
+			if tc.errCheck != nil {
+				require.True(t, tc.errCheck(err), "%v", err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, called)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestUnconditionalWritesUpsertRevisionsInSortedOrder(t *testing.T) {
 	tx, mock := newMockTx(t)
 	ctx := context.Background()
@@ -227,6 +268,36 @@ func TestCompositeTargetIsEvaluatedAgainstAllMembers(t *testing.T) {
 	flushed.Committed()
 	require.Equal(t, quote(compositeValidator(dpp, members, map[ResourceRef]int64{shellA: 2, submodelA: 8})), state.currentWriteETag())
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestStaleCompositeSnapshotHonorsHTTPPreconditions(t *testing.T) {
+	dpp := Ref(KindDPP, "dpp-1")
+	members := []ResourceRef{shellA}
+	snapshot := &CompositeSnapshot{revisions: map[ResourceRef]int64{shellA: 2}}
+	for _, test := range []struct {
+		name         string
+		header       http.Header
+		precondition bool
+	}{
+		{name: "unconditional"},
+		{name: "stale If-Match", header: http.Header{"If-Match": {quote(compositeValidator(dpp, members, snapshot.revisions))}}, precondition: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tx, mock := newMockTx(t)
+			ctx, _ := requestContext(http.MethodPatch, &dpp, test.header, false)
+			TouchCompositeIfCurrent(ctx, tx, dpp, members, members, OpUpdate, snapshot)
+			require.NoError(t, Touch(ctx, tx, shellA, OpUpdate))
+			mock.ExpectExec(placeholderPattern).WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectQuery(lockPattern).WillReturnRows(sqlmock.NewRows([]string{"revision"}).AddRow(3))
+			_, err := FlushTx(tx)
+			if test.precondition {
+				require.True(t, IsPreconditionFailed(err))
+			} else {
+				require.ErrorIs(t, err, ErrStaleComposite)
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestCompositeWithDeletedMemberMatchesNoTag(t *testing.T) {

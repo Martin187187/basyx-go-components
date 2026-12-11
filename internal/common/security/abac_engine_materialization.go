@@ -542,3 +542,19 @@ func resolveObjects(index definitionIndex, names []string, seen map[string]bool)
 
 	return out, nil
 }
+
+// CanonicalPolicyDefinitionKind identifies a reusable policy section from its public aliases.
+func CanonicalPolicyDefinitionKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "attributes", "attribute", "defattributes":
+		return "attributes"
+	case "acls", "acl", "defacls":
+		return "acls"
+	case "objects", "object", "defobjects":
+		return "objects"
+	case "formulas", "formula", "defformulas":
+		return "formulas"
+	default:
+		return ""
+	}
+}

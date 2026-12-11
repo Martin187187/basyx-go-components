@@ -73,3 +73,15 @@ func pagedResponse[T any](results T, nextCursor string) model.ImplResponse {
 
 	return model.Response(http.StatusOK, res)
 }
+
+func (s *AssetAdministrationShellRegistryAPIAPIService) protectedDescriptorPage(ctx context.Context, limit int32, cursor string) (model.ImplResponse, error) {
+	const operation = "GetAllAssetAdministrationShellDescriptors"
+	docs, next, err := s.aasRegistryBackend.ProtectedDescriptorPage(ctx, limit, cursor)
+	if common.IsErrServiceUnavailable(err) {
+		return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "ProtectedProjection"), nil
+	}
+	if err != nil {
+		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, operation, "ProtectedPage"), err
+	}
+	return pagedResponse(docs, next), nil
+}

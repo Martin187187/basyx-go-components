@@ -47,6 +47,9 @@ const ReBACDecisionRuleID = "rebac"
 // not answer. The middleware maps it to 503 and never falls back to ABAC-only.
 var ErrReBACUnavailable = errors.New("SECURITY-REBAC-UNAVAILABLE relationship-based authorization is unavailable")
 
+// ErrElementRelationshipDenied indicates that the protected database operation denied the requested relationship.
+var ErrElementRelationshipDenied = errors.New("SECURITY-REBAC-ELEMENTDENIED required relationship absent")
+
 // ReBACRoute is the matched API route of a request, relative to the context path.
 type ReBACRoute struct {
 	Method  string
@@ -152,6 +155,8 @@ type reBACOutcome uint8
 const (
 	reBACOutcomeABACOnly reBACOutcome = iota
 	reBACOutcomeGranted
+	reBACOutcomeGuardedPoint
+	reBACOutcomeDeferredPoint
 	reBACOutcomeEmptyList
 	reBACOutcomeManagement
 	reBACOutcomeUnavailable
@@ -166,6 +171,7 @@ func resolveReBAC(
 	session *AuthorizationSession,
 	evaluation AuthorizationEvaluation,
 	routePath string,
+	policyPath string,
 ) (reBACOutcome, ReBACRoute, *ReBACGrantSet) {
 	if settings.ReBAC == nil || evaluation.Reason == DecisionRouteNotFound {
 		return reBACOutcomeABACOnly, ReBACRoute{}, nil
@@ -187,6 +193,16 @@ func resolveReBAC(
 	if len(pending) == 0 {
 		return reBACOutcomeABACOnly, route, nil
 	}
+	if guarded, ok := settings.ReBAC.(interface{ GuardedIdentifierPage(ReBACRoute) bool }); ok && guarded.GuardedIdentifierPage(route) {
+		// The protected page rechecks the signed identity and filters its candidate identifiers before pagination.
+		return reBACOutcomeEmptyList, route, nil
+	}
+	if outcome, handled := guardedAdmissionOutcome(r, settings, route, evaluation.Allowed); handled {
+		return outcome, route, nil
+	}
+	if outcome, handled := guardedPointOutcome(r, settings, route, policyPath); handled {
+		return outcome, route, nil
+	}
 	grants, err := settings.ReBAC.Resolve(r.Context(), ReBACRequest{
 		Route:         route,
 		Claims:        FromContext(r),
@@ -201,6 +217,48 @@ func resolveReBAC(
 		return withoutGrantsOutcome(settings.ReBAC, evaluation, route), route, nil
 	}
 	return reBACOutcomeGranted, route, grants
+}
+
+func guardedAdmissionOutcome(r *http.Request, settings ABACSettings, route ReBACRoute, abacAllowed bool) (reBACOutcome, bool) {
+	guarded, ok := settings.ReBAC.(interface {
+		GuardedAdmission(context.Context, ReBACRoute, bool) (bool, bool, error)
+	})
+	if !ok {
+		return reBACOutcomeABACOnly, false
+	}
+	allowed, handled, err := guarded.GuardedAdmission(r.Context(), route, abacAllowed)
+	if err != nil {
+		return reBACOutcomeUnavailable, true
+	}
+	if allowed {
+		return reBACOutcomeGuardedPoint, true
+	}
+	return reBACOutcomeABACOnly, handled
+}
+
+func guardedPointOutcome(r *http.Request, settings ABACSettings, route ReBACRoute, policyPath string) (reBACOutcome, bool) {
+	ctx := r.Context()
+	deferred, ok := settings.ReBAC.(interface {
+		DeferPointRead(context.Context, ReBACRoute) bool
+	})
+	if ok && r.URL.RawQuery == "" && !denyAsNotFound(settings, policyPath) && deferred.DeferPointRead(ctx, route) {
+		return reBACOutcomeDeferredPoint, true
+	}
+	guard, ok := settings.ReBAC.(interface {
+		GuardedPointRead(context.Context, ReBACRoute) (handled, allowed bool, err error)
+	})
+	if !ok {
+		return reBACOutcomeABACOnly, false
+	}
+	handled, allowed, err := guard.GuardedPointRead(ctx, route)
+	if err != nil {
+		slog.ErrorContext(ctx, "ReBAC admission unavailable", "error.code", "SECURITY-REBAC-POINT", "error", err)
+		return reBACOutcomeUnavailable, true
+	}
+	if allowed {
+		return reBACOutcomeGuardedPoint, true
+	}
+	return reBACOutcomeABACOnly, handled
 }
 
 // withoutGrantsOutcome keeps the ABAC decision, except that list routes the

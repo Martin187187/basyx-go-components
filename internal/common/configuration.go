@@ -37,6 +37,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/amqp"
@@ -280,11 +281,12 @@ func PrintSplash(output io.Writer) error {
 // It combines server settings, database configuration, CORS policy,
 // OIDC authentication, and ABAC authorization settings.
 type Config struct {
-	MCP        MCPConfig            `mapstructure:"mcp" yaml:"mcp"`           // Optional MCP endpoint (AAS Environment only)
-	Logging    commonlogging.Config `mapstructure:"logging" yaml:"logging"`   // Process logging configuration
-	Server     ServerConfig         `mapstructure:"server" yaml:"server"`     // HTTP server configuration
-	Postgres   PostgresConfig       `mapstructure:"postgres" yaml:"postgres"` // PostgreSQL database settings
-	CorsConfig CorsConfig           `mapstructure:"cors" yaml:"cors"`         // CORS policy configuration
+	PolicyEnforcementEnabled bool                 `mapstructure:"-" yaml:"-" json:"-"`
+	MCP                      MCPConfig            `mapstructure:"mcp" yaml:"mcp"`           // Optional MCP endpoint (AAS Environment only)
+	Logging                  commonlogging.Config `mapstructure:"logging" yaml:"logging"`   // Process logging configuration
+	Server                   ServerConfig         `mapstructure:"server" yaml:"server"`     // HTTP server configuration
+	Postgres                 PostgresConfig       `mapstructure:"postgres" yaml:"postgres"` // PostgreSQL database settings
+	CorsConfig               CorsConfig           `mapstructure:"cors" yaml:"cors"`         // CORS policy configuration
 
 	General  GeneralConfig  `mapstructure:"general" yaml:"general"`   // General configuration
 	OIDC     OIDCConfig     `mapstructure:"oidc" yaml:"oidc"`         // OpenID Connect authentication
@@ -359,6 +361,7 @@ type EventingConfig struct {
 
 // EventFeedConfig configures the REST Event Feed module.
 type EventFeedConfig struct {
+	RetainedReadEnabled   bool   `mapstructure:"retainedReadEnabled" yaml:"retainedReadEnabled" json:"retainedReadEnabled"`
 	Enabled               bool   `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
 	MaxAgeDays            int    `mapstructure:"maxAgeDays" yaml:"maxAgeDays" json:"maxAgeDays"`
 	HardDeleteGraceDays   int    `mapstructure:"hardDeleteGraceDays" yaml:"hardDeleteGraceDays" json:"hardDeleteGraceDays"`
@@ -546,6 +549,14 @@ func LoadConfig(configPath string) (*Config, error) {
 	if err := v.Unmarshal(cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config: %w", err)
 	}
+	enabled, err := policyEnforcementEnabled()
+	if err != nil {
+		return nil, err
+	}
+	if enabled && !enforcementRehearsal {
+		return nil, fmt.Errorf("CONFIG-ENFORCEMENT-UNQUALIFIED database enforcement is undergoing qualification; keep RLS_PV_ENABLED=false on production databases")
+	}
+	cfg.PolicyEnforcementEnabled = enabled
 	applyLoggingEnvOverrides(cfg)
 
 	normalizedLogging, err := commonlogging.Normalize(cfg.Logging)
@@ -596,6 +607,18 @@ func LoadConfig(configPath string) (*Config, error) {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+func policyEnforcementEnabled() (bool, error) {
+	value := strings.TrimSpace(os.Getenv("RLS_PV_ENABLED"))
+	if value == "" {
+		return false, nil
+	}
+	enabled, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("CONFIG-ENFORCEMENT-FLAG invalid RLS_PV_ENABLED")
+	}
+	return enabled, nil
 }
 
 func applyLoggingEnvOverrides(cfg *Config) {
@@ -1023,6 +1046,7 @@ func applyEventingEnvOverrides(cfg *Config) {
 		cfg.Eventing.TopicPrefix = value
 	}
 	applyBoolEnv("BASYX_EVENTING_FEED_ENABLED", func(value bool) { cfg.Eventing.Feed.Enabled = value })
+	applyBoolEnv("BASYX_EVENTING_FEED_RETAINED_READ_ENABLED", func(value bool) { cfg.Eventing.Feed.RetainedReadEnabled = value })
 	applyIntEnv("BASYX_EVENTING_FEED_MAX_AGE_DAYS", func(value int) { cfg.Eventing.Feed.MaxAgeDays = value })
 	applyIntEnv("BASYX_EVENTING_FEED_HARD_DELETE_GRACE_DAYS", func(value int) { cfg.Eventing.Feed.HardDeleteGraceDays = value })
 	if value, ok := lookupTrimmedEnv("BASYX_EVENTING_FEED_SOURCE_BASE_URL"); ok {
@@ -1042,6 +1066,9 @@ func validateHistoryAndEventingConfig(cfg *Config) error {
 
 	if err := validateHistoryConfig(cfg); err != nil {
 		return err
+	}
+	if cfg.Eventing.Feed.RetainedReadEnabled && (!cfg.PolicyEnforcementEnabled || cfg.Eventing.Feed.Enabled || cfg.Eventing.Enabled) {
+		return fmt.Errorf("CONFIG-EVENTING-FEED-RETAINED retained reads require scoped enforcement with live eventing disabled")
 	}
 	return validateEventingConfig(cfg.Eventing)
 }
@@ -1145,13 +1172,13 @@ func validateEventingConfig(cfg EventingConfig) error {
 	if err := validateEventURLs(cfg); err != nil {
 		return err
 	}
-	if cfg.Enabled || cfg.Feed.Enabled {
+	if cfg.Enabled || cfg.Feed.Enabled || cfg.Feed.RetainedReadEnabled {
 		format := strings.ToLower(strings.TrimSpace(cfg.Format))
 		if format != "" && format != "cloudevents" {
 			return fmt.Errorf("CONFIG-EVENTING-FORMAT unsupported eventing.format %q (supported: cloudevents)", cfg.Format)
 		}
 	}
-	if !cfg.Feed.Enabled {
+	if !cfg.Feed.Enabled && !cfg.Feed.RetainedReadEnabled {
 		return nil
 	}
 	if cfg.Feed.MaxAgeDays < 0 {

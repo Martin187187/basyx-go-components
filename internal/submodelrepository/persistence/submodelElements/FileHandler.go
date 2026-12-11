@@ -667,11 +667,12 @@ func readDownloadFileMetadata(ctx context.Context, tx *sql.Tx, submodelID string
 		}
 		return downloadFileMetadata{}, common.NewInternalServerError("SMREPO-DOWNLOADATTACHMENT-METADATA " + err.Error())
 	}
-	metadata.fileName = resolveDownloadFileName(fileName, fileValue, idShortPath)
+	metadata.fileName = ResolveDownloadFileName(fileName, fileValue, idShortPath)
 	return metadata, nil
 }
 
-func resolveDownloadFileName(fileName sql.NullString, fileValue sql.NullString, idShortPath string) string {
+// ResolveDownloadFileName preserves download filename precedence for File attachments.
+func ResolveDownloadFileName(fileName sql.NullString, fileValue sql.NullString, idShortPath string) string {
 	if fileName.Valid {
 		if safeFileName := normalizeDownloadFileName(fileName.String); safeFileName != "" {
 			return safeFileName

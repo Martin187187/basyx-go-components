@@ -1,0 +1,190 @@
+[
+  {
+    "modelType": "RelationshipElement",
+    "first": {
+      "type": "ModelReference",
+      "keys": [
+        {
+          "type": "Submodel",
+          "value": "urn:metadata:reference:target"
+        },
+        {
+          "type": "Property",
+          "value": "FirstPrivate"
+        }
+      ]
+    },
+    "second": {
+      "type": "ModelReference",
+      "keys": [
+        {
+          "type": "Submodel",
+          "value": "urn:metadata:reference:target"
+        },
+        {
+          "type": "Property",
+          "value": "SecondPrivate"
+        }
+      ]
+    },
+    "idShort": "Relationship",
+    "category": "CONSTANT"
+  },
+  {
+    "modelType": "AnnotatedRelationshipElement",
+    "first": {
+      "type": "ModelReference",
+      "keys": [
+        {
+          "type": "Submodel",
+          "value": "urn:metadata:reference:target"
+        },
+        {
+          "type": "Property",
+          "value": "FirstPrivate"
+        }
+      ]
+    },
+    "second": {
+      "type": "ModelReference",
+      "keys": [
+        {
+          "type": "Submodel",
+          "value": "urn:metadata:reference:target"
+        },
+        {
+          "type": "Property",
+          "value": "SecondPrivate"
+        }
+      ]
+    },
+    "annotations": [
+      {
+        "modelType": "Property",
+        "idShort": "AnnotationPrivate",
+        "valueType": "xs:string",
+        "value": "operation-private-value"
+      }
+    ],
+    "idShort": "Annotation",
+    "category": "CONSTANT"
+  },
+  {
+    "modelType": "Entity",
+    "entityType": "CoManagedEntity",
+    "statements": [
+      {
+        "modelType": "Property",
+        "idShort": "StatementPrivate",
+        "valueType": "xs:string",
+        "value": "operation-private-value"
+      }
+    ],
+    "idShort": "Entity",
+    "category": "CONSTANT"
+  },
+  {
+    "modelType": "Operation",
+    "inputVariables": [
+      {
+        "value": {
+          "modelType": "Property",
+          "idShort": "InputPrivate",
+          "valueType": "xs:string",
+          "value": "operation-private-value"
+        }
+      }
+    ],
+    "outputVariables": [
+      {
+        "value": {
+          "modelType": "Property",
+          "idShort": "OutputPrivate",
+          "valueType": "xs:string",
+          "value": "operation-private-value"
+        }
+      }
+    ],
+    "inoutputVariables": [
+      {
+        "value": {
+          "modelType": "Property",
+          "idShort": "InoutPrivate",
+          "valueType": "xs:string",
+          "value": "operation-private-value"
+        }
+      }
+    ],
+    "idShort": "Operation",
+    "category": "CONSTANT"
+  },
+  {
+    "modelType": "BasicEventElement",
+    "observed": {
+      "type": "ModelReference",
+      "keys": [
+        {
+          "type": "Submodel",
+          "value": "urn:metadata:reference:target"
+        },
+        {
+          "type": "Property",
+          "value": "ObservedPrivate"
+        }
+      ]
+    },
+    "direction": "output",
+    "state": "on",
+    "messageTopic": "topic-visible",
+    "idShort": "Event",
+    "category": "CONSTANT"
+  },
+  {
+    "modelType": "BasicEventElement",
+    "observed": {
+      "type": "ModelReference",
+      "keys": [
+        {
+          "type": "Submodel",
+          "value": "urn:metadata:reference:target"
+        },
+        {
+          "type": "Property",
+          "value": "ObservedPrivate"
+        }
+      ]
+    },
+    "direction": "input",
+    "state": "off",
+    "messageTopic": "topic-visible",
+    "messageBroker": {
+      "type": "ExternalReference",
+      "keys": [
+        {
+          "type": "GlobalReference",
+          "value": "urn:metadata:visible:broker"
+        }
+      ]
+    },
+    "lastUpdate": "2026-01-01T10:00:00Z",
+    "minInterval": "PT1S",
+    "maxInterval": "PT5S",
+    "idShort": "EventBroker",
+    "category": "CONSTANT",
+    "semanticId": {
+      "type": "ExternalReference",
+      "keys": [
+        {
+          "type": "GlobalReference",
+          "value": "urn:metadata:event:semantic"
+        }
+      ]
+    },
+    "description": [
+      {
+        "language": "en",
+        "text": "Event metadata"
+      }
+    ]
+  }
+]

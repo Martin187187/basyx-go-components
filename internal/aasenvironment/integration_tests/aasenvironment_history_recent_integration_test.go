@@ -33,6 +33,8 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/testenv"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -70,9 +72,7 @@ func TestAASEnvironmentDelegatesHistoryRecentChangesAndBatchAssetKind(t *testing
 	status, body, _ := doAASEnvRequest(t, aasEnvNoRedirectClient, http.MethodPost, aasEnvBaseURL+"/shells", aasPayload)
 	require.Equal(t, http.StatusCreated, status, "response=%s", string(body))
 
-	time.Sleep(30 * time.Millisecond)
-	aasV1Date := time.Now().UTC()
-	time.Sleep(30 * time.Millisecond)
+	aasV1Date := testenv.LatestHistoryTime(t, integrationTestDSN, "aas_history", aasID)
 
 	aasPayload["assetInformation"].(map[string]any)["assetType"] = "env-type-v2"
 	status, body, _ = doAASEnvRequest(t, aasEnvNoRedirectClient, http.MethodPut, aasEnvBaseURL+"/shells/"+encodedAASID, aasPayload)

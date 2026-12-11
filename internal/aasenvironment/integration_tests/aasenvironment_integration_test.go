@@ -26,8 +26,6 @@
 package main
 
 import (
-	"database/sql"
-	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -141,30 +139,5 @@ func TestIntegration(t *testing.T) {
 
 func resetDatabase(t *testing.T) {
 	t.Helper()
-
-	db, err := sql.Open("pgx", integrationTestDSN)
-	require.NoError(t, err)
-	defer func() { _ = db.Close() }()
-
-	rows, err := db.Query("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
-	require.NoError(t, err)
-	defer func() { _ = rows.Close() }()
-
-	tables := make([]string, 0, 64)
-	for rows.Next() {
-		var table string
-		require.NoError(t, rows.Scan(&table))
-		tables = append(tables, table)
-	}
-	require.NoError(t, rows.Err())
-
-	for _, table := range tables {
-		truncateQuery := fmt.Sprintf("TRUNCATE TABLE %s RESTART IDENTITY CASCADE", quoteIdentifier(table))
-		_, execErr := db.Exec(truncateQuery)
-		require.NoErrorf(t, execErr, "failed to truncate table %s", table)
-	}
-}
-
-func quoteIdentifier(identifier string) string {
-	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`
+	resetDatabaseForUploadIT(t, integrationTestDSN)
 }

@@ -44,9 +44,10 @@ import (
 // PostgreSQLCompanyLookupDatabase provides PostgreSQL-backed persistence for
 // the Company Lookup Service. The database pool remains owned by the caller.
 type PostgreSQLCompanyLookupDatabase struct {
-	db           *sql.DB
-	readerDB     *sql.DB
-	cacheEnabled bool
+	db             *sql.DB
+	readerDB       *sql.DB
+	cacheEnabled   bool
+	isolateCompany bool
 }
 
 // NewPostgreSQLCompanyLookupBackendFromPools creates a backend using
@@ -61,6 +62,16 @@ func NewPostgreSQLCompanyLookupBackendFromPools(writer *sql.DB, reader *sql.DB, 
 	return &PostgreSQLCompanyLookupDatabase{db: writer, readerDB: reader, cacheEnabled: cacheEnabled}, nil
 }
 
+// NewPublicCompanyLookupBackend selects the isolated storage after the database cutover.
+func NewPublicCompanyLookupBackend(writer, reader *sql.DB, cacheEnabled, isolateCompany bool) (*PostgreSQLCompanyLookupDatabase, error) {
+	backend, err := NewPostgreSQLCompanyLookupBackendFromPools(writer, reader, cacheEnabled)
+	if err != nil {
+		return nil, err
+	}
+	backend.isolateCompany = isolateCompany
+	return backend, nil
+}
+
 func (p *PostgreSQLCompanyLookupDatabase) readDB(ctx context.Context) *sql.DB {
 	return common.PostgresReadPool(ctx, p.db, p.readerDB)
 }
@@ -71,6 +82,9 @@ func (p *PostgreSQLCompanyLookupDatabase) InsertCompanyDescriptor(
 	ctx context.Context,
 	companyDescriptor model.CompanyDescriptor,
 ) (model.CompanyDescriptor, error) {
+	if p.isolateCompany {
+		return p.createIsolatedCompany(ctx, companyDescriptor)
+	}
 	return descriptors.InsertCompanyDescriptor(ctx, p.db, companyDescriptor)
 }
 
@@ -80,6 +94,9 @@ func (p *PostgreSQLCompanyLookupDatabase) GetCompanyDescriptorByID(
 	ctx context.Context,
 	companyIdentifier string,
 ) (model.CompanyDescriptor, error) {
+	if p.isolateCompany {
+		return p.readIsolatedCompany(ctx, companyIdentifier)
+	}
 	var result model.CompanyDescriptor
 	err := common.ExecuteInReadTransaction(ctx, p.readDB(ctx), "COMPANYLOOKUP-GETDESC-STARTTX", "COMPANYLOOKUP-GETDESC-COMMIT", func(tx *sql.Tx) error {
 		var txErr error
@@ -95,6 +112,9 @@ func (p *PostgreSQLCompanyLookupDatabase) DeleteCompanyDescriptorByID(
 	ctx context.Context,
 	companyIdentifier string,
 ) error {
+	if p.isolateCompany {
+		return p.deleteIsolatedCompany(ctx, companyIdentifier)
+	}
 	return descriptors.DeleteCompanyDescriptorByID(ctx, p.db, companyIdentifier)
 }
 
@@ -104,6 +124,9 @@ func (p *PostgreSQLCompanyLookupDatabase) ReplaceCompanyDescriptor(
 	ctx context.Context,
 	companyDescriptor model.CompanyDescriptor,
 ) (model.CompanyDescriptor, error) {
+	if p.isolateCompany {
+		return p.replaceIsolatedCompany(ctx, companyDescriptor)
+	}
 	return descriptors.ReplaceCompanyDescriptor(ctx, p.db, companyDescriptor)
 }
 
@@ -116,6 +139,9 @@ func (p *PostgreSQLCompanyLookupDatabase) ListCompanyDescriptors(
 	name string,
 	assetID string,
 ) ([]model.CompanyDescriptor, string, error) {
+	if p.isolateCompany {
+		return p.listIsolatedCompanies(ctx, limit, cursor, name, assetID)
+	}
 	var result []model.CompanyDescriptor
 	var nextCursor string
 	err := common.ExecuteInReadTransaction(ctx, p.readDB(ctx), "COMPANYLOOKUP-LISTDESC-STARTTX", "COMPANYLOOKUP-LISTDESC-COMMIT", func(tx *sql.Tx) error {
@@ -131,5 +157,8 @@ func (p *PostgreSQLCompanyLookupDatabase) ExistsCompanyDescriptorByID(
 	ctx context.Context,
 	companyIdentifier string,
 ) (bool, error) {
+	if p.isolateCompany {
+		return p.isolatedCompanyExists(ctx, companyIdentifier)
+	}
 	return descriptors.ExistsCompanyDescriptorByID(ctx, p.db, companyIdentifier)
 }

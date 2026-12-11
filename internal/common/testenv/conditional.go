@@ -261,3 +261,17 @@ func MaxResourceRevision(t *testing.T, db *sql.DB, kind string) int64 {
 	require.NoError(t, db.QueryRow(query, args...).Scan(&revision))
 	return revision
 }
+
+// LatestHistoryTime returns the timestamp PostgreSQL recorded for a committed resource change.
+func LatestHistoryTime(t *testing.T, dsn, table, id string) time.Time {
+	t.Helper()
+	db, err := sql.Open("pgx", dsn)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	query, args, err := conditionalDialect.From(goqu.S("public").Table(table)).Select(goqu.MAX("valid_from")).
+		Where(goqu.C("identifier").Eq(id)).Prepared(true).ToSQL()
+	require.NoError(t, err)
+	var observed time.Time
+	require.NoError(t, db.QueryRowContext(t.Context(), query, args...).Scan(&observed))
+	return observed.UTC()
+}

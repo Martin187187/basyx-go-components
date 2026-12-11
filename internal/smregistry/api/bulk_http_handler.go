@@ -53,9 +53,14 @@ func (h *BulkHTTPHandler) RegisterRoutes(router chi.Router, includeAsyncLookupRo
 	router.Delete("/bulk/submodel-descriptors", h.deleteBulkSubmodelDescriptorsByID)
 
 	if includeAsyncLookupRoutes {
-		router.Get("/bulk/status/{handleId}", h.getBulkJobStatus)
-		router.Get("/bulk/result/{handleId}", h.getBulkJobResult)
+		h.RegisterLookupRoutes(router)
 	}
+}
+
+// RegisterLookupRoutes adds status and result for the bound descriptor job manager.
+func (h *BulkHTTPHandler) RegisterLookupRoutes(router chi.Router) {
+	router.Get("/bulk/status/{handleId}", h.getBulkJobStatus)
+	router.Get("/bulk/result/{handleId}", h.getBulkJobResult)
 }
 
 func (h *BulkHTTPHandler) createBulkSubmodelDescriptors(w http.ResponseWriter, r *http.Request) {

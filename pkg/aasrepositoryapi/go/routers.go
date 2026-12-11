@@ -79,6 +79,8 @@ func EncodeJSONResponse(i interface{}, status *int, w http.ResponseWriter) error
 		switch r := i.(type) {
 		case model.PlainText:
 			return model.WritePlainText(w, r, status)
+		case model.StreamDownload:
+			return model.WriteStreamDownload(w, r, status)
 		case Redirect:
 			wHeader.Set("Location", r.Location)
 			if status != nil {

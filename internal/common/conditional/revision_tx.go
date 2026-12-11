@@ -90,11 +90,29 @@ func (t *touchState) apply(op Operation) {
 	}
 }
 
+// CompositeSnapshot records the member revisions from the snapshot used to prepare a write.
+type CompositeSnapshot struct {
+	revisions map[ResourceRef]int64
+}
+
+// CaptureCompositeSnapshot must run in the same read transaction as the resource load.
+func CaptureCompositeSnapshot(ctx context.Context, tx *sql.Tx, members []ResourceRef) (*CompositeSnapshot, error) {
+	revisions, err := readRevisions(ctx, tx, members)
+	if err != nil {
+		return nil, err
+	}
+	return &CompositeSnapshot{revisions: revisions}, nil
+}
+
+// ErrStaleComposite means a member changed between preparing and committing a composite write.
+var ErrStaleComposite = errors.New("COMMON-CONDREQ-STALECOMPOSITE a member changed while the update was being prepared")
+
 type compositeTouch struct {
-	ref    ResourceRef
-	before []ResourceRef
-	after  []ResourceRef
-	op     Operation
+	snapshot *CompositeSnapshot
+	ref      ResourceRef
+	before   []ResourceRef
+	after    []ResourceRef
+	op       Operation
 }
 
 // pendingTx collects the revision changes of one transaction until commit.
@@ -129,6 +147,11 @@ func Touch(ctx context.Context, tx *sql.Tx, ref ResourceRef, op Operation) error
 // precondition is evaluated against, after the members once the write is
 // done. The members' own changes are recorded with Touch.
 func TouchComposite(ctx context.Context, tx *sql.Tx, ref ResourceRef, before []ResourceRef, after []ResourceRef, op Operation) {
+	TouchCompositeIfCurrent(ctx, tx, ref, before, after, op, nil)
+}
+
+// TouchCompositeIfCurrent also requires the stored member revisions to match the mutation snapshot at commit.
+func TouchCompositeIfCurrent(ctx context.Context, tx *sql.Tx, ref ResourceRef, before, after []ResourceRef, op Operation, snapshot *CompositeSnapshot) {
 	if tx == nil {
 		return
 	}
@@ -136,10 +159,11 @@ func TouchComposite(ctx context.Context, tx *sql.Tx, ref ResourceRef, before []R
 	registry.Lock()
 	defer registry.Unlock()
 	pending.composite = &compositeTouch{
-		ref:    ref,
-		before: append([]ResourceRef(nil), before...),
-		after:  append([]ResourceRef(nil), after...),
-		op:     op,
+		snapshot: snapshot,
+		ref:      ref,
+		before:   append([]ResourceRef(nil), before...),
+		after:    append([]ResourceRef(nil), after...),
+		op:       op,
 	}
 }
 
@@ -223,7 +247,7 @@ func (p *pendingTx) flush(tx *sql.Tx) (*Flushed, error) {
 			return nil, err
 		}
 	}
-	locked := p.lockedRefs(evaluate)
+	locked := p.lockedRefs(evaluate || (p.composite != nil && p.composite.snapshot != nil))
 	previous, revisions, err := p.writePlain(tx, locked)
 	if err != nil {
 		return nil, err
@@ -236,10 +260,29 @@ func (p *pendingTx) flush(tx *sql.Tx) (*Flushed, error) {
 			return nil, err
 		}
 	}
+	if err = p.checkCompositeSnapshot(tx, previous); err != nil {
+		return nil, err
+	}
 	if err = p.writeLocked(tx, locked, revisions); err != nil {
 		return nil, err
 	}
 	return &Flushed{state: p.state, evaluated: evaluate, writeETag: p.writeETag(previous, revisions)}, nil
+}
+
+func (p *pendingTx) checkCompositeSnapshot(tx *sql.Tx, previous map[ResourceRef]int64) error {
+	if p.composite == nil || p.composite.snapshot == nil {
+		return nil
+	}
+	for ref, expected := range p.composite.snapshot.revisions {
+		if actual, ok := previous[ref]; !ok || actual != expected {
+			return ErrStaleComposite
+		}
+	}
+	existed, err := p.membersExisted(tx)
+	if err == nil && !existed {
+		return ErrStaleComposite
+	}
+	return err
 }
 
 func (p *pendingTx) touchesTarget() bool {
@@ -521,8 +564,20 @@ func VerifyTarget(ctx context.Context, q Queryer) error {
 	if !exists {
 		return ErrTargetNotFound
 	}
-	target := newWriteTarget(true, concurrencyValidator(*state.target, revision), nil)
-	if err = evaluateWrite(state.conds, target, false); err != nil {
+	return VerifyObservedTarget(ctx, *state.target, revision)
+}
+
+// VerifyObservedTarget evaluates a non-mutating action against an authorized snapshot.
+func VerifyObservedTarget(ctx context.Context, target ResourceRef, revision int64) error {
+	state := stateFromContext(ctx)
+	if state == nil || state.mode != ModeVerifyOnly || state.target == nil || !state.conds.present() {
+		return nil
+	}
+	if !state.isTarget(target) || revision < 0 {
+		return errNotEvaluated
+	}
+	existing := newWriteTarget(true, concurrencyValidator(target, revision), nil)
+	if err := evaluateWrite(state.conds, existing, false); err != nil {
 		state.setFailure(err)
 		return err
 	}
@@ -547,6 +602,14 @@ func ObserveRevision(ctx context.Context, ref ResourceRef, revision int64) {
 	}
 }
 
+// ObserveCompositeValidator records the validator returned with the authorized composite representation.
+func ObserveCompositeValidator(ctx context.Context, ref ResourceRef, validator string) {
+	state := stateFromContext(ctx)
+	if state.observesReads() && state.isTarget(ref) {
+		state.observeComposite(validator)
+	}
+}
+
 // RevisionUpsertDataset builds the statement that assigns new revisions to
 // created or changed resources, for writes that run as one statement batch
 // instead of a database/sql transaction. It returns kind, identifier and
@@ -564,11 +627,21 @@ func RevisionUpsertDataset(refs ...ResourceRef) *goqu.InsertDataset {
 // RecordCreated records the revision of a resource that a collection POST
 // created outside FlushTx, so the response carries its entity tag.
 func RecordCreated(ctx context.Context, ref ResourceRef, revision int64) {
-	state := stateFromContext(ctx)
-	if state == nil || state.mode != ModeCollection || state.kind != ref.Kind {
-		return
+	recordCreatedTag(ctx, ref, ConcurrencyETag(ref, revision))
+}
+
+// RecordCompositeCreated records the validator of an aggregate created in one committed transaction.
+func RecordCompositeCreated(ctx context.Context, ref ResourceRef, validator string) {
+	if ref.Kind == KindDPP && validator != "" {
+		recordCreatedTag(ctx, ref, quote(validator))
 	}
-	state.recordCommit(false, ConcurrencyETag(ref, revision))
+}
+
+func recordCreatedTag(ctx context.Context, ref ResourceRef, tag string) {
+	state := stateFromContext(ctx)
+	if state != nil && state.mode == ModeCollection && state.kind == ref.Kind {
+		state.recordCommit(false, tag)
+	}
 }
 
 // RevisionUpsertIfDataset builds the statement that assigns a new revision to

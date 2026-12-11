@@ -31,6 +31,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
@@ -43,10 +44,11 @@ import (
 // Enabled: toggles ABAC enforcement.
 // Model: provides the AccessModel that evaluates authorization rules.
 type ABACSettings struct {
-	Enabled             bool
-	EnableImplicitCasts bool
-	Model               *AccessModel
-	ModelProvider       AccessModelProvider
+	finiteIdentifierAdmission func(string) bool
+	Enabled                   bool
+	EnableImplicitCasts       bool
+	Model                     *AccessModel
+	ModelProvider             AccessModelProvider
 	// DenyAsNotFoundPrefixes hides denied requests below sensitive route
 	// prefixes by returning 404 instead of 403.
 	DenyAsNotFoundPrefixes []string
@@ -165,19 +167,21 @@ func serveAuthorizedRequest(
 	opts.EnableImplicitCasts = settings.EnableImplicitCasts
 	session := newAuthorizationSession(model, claims, nil, opts)
 	session.omitResponseFilters = operationOmitsResponseFilters(r.Method, model.basePath, routePath)
-	evaluation := session.evaluate(r.Method, policyPath)
-	if policyPath != routePath {
-		evaluation = model.AuthorizeWithFilterWithOptions(EvalInput{
-			Method:    r.Method,
-			Path:      policyPath,
-			RoutePath: routePath,
-			Claims:    session.claims,
-			Globals:   session.globals,
-		}, opts)
-	}
+	indexed := indexedIdentifierRequest(settings.finiteIdentifierAdmission, r.Method, model.basePath, policyPath, routePath)
+	evaluation := session.evaluateRequestRoute(r.Method, policyPath, routePath, indexed)
 
 	environment := session.evaluateEnvironment(r.Method, policyPath, routePath)
-	outcome, route, grants := resolveReBAC(r, settings, session, evaluation, routePath)
+	if cfg, ok := common.ConfigFromContext(r.Context()); ok && cfg.PolicyEnforcementEnabled {
+		op := RequestOperation{Method: r.Method, Path: normalizeRoutePath(stripBasePath(model.basePath, policyPath))}
+		r = r.WithContext(context.WithValue(r.Context(), requestOperationKey{}, op))
+	}
+	outcome, route, grants := resolveReBAC(r, settings, session, evaluation, routePath, policyPath)
+	if outcome == reBACOutcomeDeferredPoint {
+		op, _ := OperationFromContext(r.Context())
+		op.deferredRelationship = true
+		op.requireRelationship = !evaluation.Allowed
+		r = r.WithContext(context.WithValue(r.Context(), requestOperationKey{}, op))
+	}
 	switch outcome {
 	case reBACOutcomeManagement:
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), reBACRouteContextKey{}, route)))
@@ -185,7 +189,7 @@ func serveAuthorizedRequest(
 	case reBACOutcomeUnavailable:
 		writeReBACUnavailable(w, r)
 		return
-	case reBACOutcomeGranted, reBACOutcomeEmptyList:
+	case reBACOutcomeGranted, reBACOutcomeGuardedPoint, reBACOutcomeDeferredPoint, reBACOutcomeEmptyList:
 		evaluation = reBACGrantedEvaluation(evaluation, route.Rights)
 	}
 
@@ -195,11 +199,14 @@ func serveAuthorizedRequest(
 		return
 	}
 
-	ctx := ContextWithAuthorizationDecision(r.Context(), AuthorizationDecision{
-		Result:        string(DecisionAllow),
-		PolicyID:      evaluation.PolicyID,
-		MatchedRuleID: decisionRuleID(evaluation.MatchedRuleID, outcome),
-	})
+	ctx := r.Context()
+	if outcome != reBACOutcomeDeferredPoint {
+		ctx = ContextWithAuthorizationDecision(ctx, AuthorizationDecision{
+			Result:        string(DecisionAllow),
+			PolicyID:      evaluation.PolicyID,
+			MatchedRuleID: decisionRuleID(evaluation.MatchedRuleID, outcome),
+		})
+	}
 	if evaluation.QueryFilter != nil {
 		ctx = context.WithValue(ctx, filterKey, evaluation.QueryFilter)
 	}
@@ -209,7 +216,10 @@ func serveAuthorizedRequest(
 		ctx = context.WithValue(ctx, environmentAuthorizationContextKey{}, environment)
 	}
 	if outcome == reBACOutcomeGranted {
-		ctx = context.WithValue(WithReBACGrants(ctx, grants), reBACRouteContextKey{}, route)
+		ctx = WithReBACGrants(ctx, grants)
+	}
+	if outcome == reBACOutcomeGranted || outcome == reBACOutcomeGuardedPoint {
+		ctx = context.WithValue(ctx, reBACRouteContextKey{}, route)
 	}
 	if state, ok := settings.ReBAC.(ReBACState); ok {
 		ctx = WithReBACState(ctx, state)
@@ -219,7 +229,7 @@ func serveAuthorizedRequest(
 }
 
 func decisionRuleID(matchedRuleID string, outcome reBACOutcome) string {
-	if outcome != reBACOutcomeGranted || matchedRuleID == ReBACDecisionRuleID {
+	if (outcome != reBACOutcomeGranted && outcome != reBACOutcomeGuardedPoint) || matchedRuleID == ReBACDecisionRuleID {
 		return matchedRuleID
 	}
 	if matchedRuleID == "" {
@@ -293,6 +303,286 @@ func routerErrorComponent(model *AccessModel) string {
 		return component
 	}
 	return "Middleware"
+}
+
+type requestOperationKey struct{}
+
+// RequestOperation records the verified router operation before persistence.
+type RequestOperation struct {
+	Method               string
+	Path                 string
+	deferredRelationship bool
+	requireRelationship  bool
+}
+
+// RelationshipRequirement reports whether the protected read must prove a grant and whether admission is deferred to that read.
+func (op RequestOperation) RelationshipRequirement() (required, deferred bool) {
+	return op.requireRelationship, op.deferredRelationship
+}
+
+// ElementReadPattern is the addressed standalone SubmodelElement resource.
+const ElementReadPattern = "/submodels/{submodelIdentifier}/submodel-elements/{idShortPath}"
+
+// SubmodelReferencePattern is the direct GET for one Submodel reference.
+const SubmodelReferencePattern = "/submodels/{submodelIdentifier}/$reference"
+
+// SubmodelMetadataPattern is the direct GET for one Submodel’s metadata.
+const SubmodelMetadataPattern = "/submodels/{submodelIdentifier}/$metadata"
+
+// SubmodelRootPathPattern lists all paths in an addressed Submodel.
+const SubmodelRootPathPattern = "/submodels/{submodelIdentifier}/$path"
+
+// SubmodelRootValuePattern is the direct route to an addressed Submodel's values.
+const SubmodelRootValuePattern = "/submodels/{submodelIdentifier}/$value"
+
+// SubmodelElementPathPagePattern pages the paths of an addressed Submodel's elements.
+const SubmodelElementPathPagePattern = "/submodels/{submodelIdentifier}/submodel-elements/$path"
+
+// SubmodelElementReferencePagePattern lists the references of the addressed Submodel’s top-level elements.
+const SubmodelElementReferencePagePattern = "/submodels/{submodelIdentifier}/submodel-elements/$reference"
+
+// SubmodelElementMetadataPagePattern lists metadata for the addressed Submodel’s top-level elements.
+const SubmodelElementMetadataPagePattern = "/submodels/{submodelIdentifier}/submodel-elements/$metadata"
+
+// SubmodelElementFullPagePattern pages the addressed Submodel's top-level element trees.
+const SubmodelElementFullPagePattern = "/submodels/{submodelIdentifier}/submodel-elements"
+
+// SubmodelResourcePattern addresses one Submodel.
+const SubmodelResourcePattern = "/submodels/{submodelIdentifier}"
+
+// SubmodelElementItemPattern addresses one Submodel element or its child placement.
+const SubmodelElementItemPattern = "/submodels/{submodelIdentifier}/submodel-elements/{idShortPath}"
+
+// SubmodelElementValuePagePattern pages the addressed Submodel's top-level element values.
+const SubmodelElementValuePagePattern = "/submodels/{submodelIdentifier}/submodel-elements/$value"
+
+// ShellResourcePattern is the addressed Shell route.
+const ShellResourcePattern = "/shells/{aasIdentifier}"
+
+// ShellReferencePattern is the direct AAS model-reference operation.
+const ShellReferencePattern = "/shells/{aasIdentifier}/$reference"
+
+// LinkedSubmodelReferencePattern reads the reference of one Submodel through its enclosing Shell.
+const LinkedSubmodelReferencePattern = "/shells/{aasIdentifier}/submodels/{submodelIdentifier}/$reference"
+
+// LinkedSubmodelMetadataPattern reads metadata of one Submodel through its enclosing Shell.
+const LinkedSubmodelMetadataPattern = "/shells/{aasIdentifier}/submodels/{submodelIdentifier}/$metadata"
+
+// LinkedSubmodelPathsPattern reads the paths of one Submodel through its enclosing Shell.
+const LinkedSubmodelPathsPattern = "/shells/{aasIdentifier}/submodels/{submodelIdentifier}/$path"
+
+// LinkedSubmodelValuePattern reads authorized values from one Submodel through its enclosing Shell.
+const LinkedSubmodelValuePattern = "/shells/{aasIdentifier}/submodels/{submodelIdentifier}/$value"
+
+// LinkedSubmodelPattern reads a Submodel through its enclosing Shell.
+const LinkedSubmodelPattern = "/shells/{aasIdentifier}/submodels/{submodelIdentifier}"
+
+// LinkedElementFullPattern reads a page of element trees through the enclosing Shell.
+const LinkedElementFullPattern = LinkedSubmodelPattern + "/submodel-elements"
+
+// LinkedElementValuePattern reads a page of element values through the enclosing Shell.
+const LinkedElementValuePattern = LinkedElementFullPattern + "/$value"
+
+// LinkedElementMetadataPattern reads top-level element metadata through the enclosing Shell.
+const LinkedElementMetadataPattern = LinkedSubmodelPattern + "/submodel-elements/$metadata"
+
+// LinkedElementReferencePattern reads top-level element references through the enclosing Shell.
+const LinkedElementReferencePattern = LinkedSubmodelPattern + "/submodel-elements/$reference"
+
+// LinkedElementPathsPattern reads the element paths of a Submodel through its enclosing Shell.
+const LinkedElementPathsPattern = LinkedSubmodelPattern + "/submodel-elements/$path"
+
+// LinkedElementReadPattern identifies one addressed element through its enclosing Shell.
+const LinkedElementReadPattern = LinkedElementFullPattern + "/{idShortPath}"
+
+// IsProtectedSubmodelWrite identifies the fixed direct Submodel mutations.
+func IsProtectedSubmodelWrite(method, pattern string) bool {
+	switch method + " " + pattern {
+	case "POST /submodels", "POST " + SubmodelElementFullPagePattern, "POST " + SubmodelElementItemPattern,
+		"DELETE " + SubmodelResourcePattern, "DELETE " + SubmodelElementItemPattern, "DELETE " + SubmodelElementItemPattern + "/attachment",
+		"PUT " + SubmodelResourcePattern, "PUT " + SubmodelResourcePattern + "/$signed", "DELETE " + SubmodelResourcePattern + "/$signed",
+		"PUT " + SubmodelElementItemPattern, "PATCH " + SubmodelElementItemPattern,
+		"PATCH " + SubmodelResourcePattern, "PATCH " + SubmodelResourcePattern + "/$signed", "PUT " + SubmodelElementItemPattern + "/attachment",
+		"PATCH " + SubmodelRootValuePattern, "PATCH " + SubmodelMetadataPattern, "PATCH " + SubmodelElementItemPattern + "/$value", "PATCH " + SubmodelElementItemPattern + "/$metadata":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsProtectedLinkedSubmodelWrite identifies the fixed mutations through a Shell.
+func IsProtectedLinkedSubmodelWrite(method, pattern string) bool {
+	switch method + " " + pattern {
+	case "POST " + LinkedElementFullPattern, "POST " + LinkedElementReadPattern,
+		"PATCH " + LinkedSubmodelPattern, "PATCH " + LinkedSubmodelValuePattern, "PATCH " + LinkedSubmodelMetadataPattern, "PATCH " + LinkedElementReadPattern + "/$value", "PATCH " + LinkedElementReadPattern + "/$metadata",
+		"PUT " + LinkedElementReadPattern, "PATCH " + LinkedElementReadPattern,
+		"PUT " + LinkedSubmodelPattern, "PUT " + LinkedElementAttachmentReadPattern,
+		"DELETE " + LinkedSubmodelPattern, "DELETE " + LinkedElementReadPattern, "DELETE " + LinkedElementAttachmentReadPattern:
+		return true
+	default:
+		return false
+	}
+}
+
+// ProtectedInvokePatterns returns the two signed synchronous operations on one mount.
+func ProtectedInvokePatterns(linked bool) []string {
+	base := SubmodelElementItemPattern
+	if linked {
+		base = LinkedElementReadPattern
+	}
+	return []string{base + "/invoke", base + "/invoke/$value"}
+}
+
+// IsProtectedInvoke identifies an addressed synchronous execution route.
+func IsProtectedInvoke(pattern string, linked bool) bool {
+	items := ProtectedInvokePatterns(linked)
+	return pattern == items[0] || pattern == items[1]
+}
+
+// ProtectedAsyncOperationPatterns returns the two submission and three result routes.
+func ProtectedAsyncOperationPatterns(linked bool) (submit, poll []string) {
+	base := SubmodelElementItemPattern
+	if linked {
+		base = LinkedElementReadPattern
+	}
+	return []string{base + "/invoke-async", base + "/invoke-async/$value"},
+		[]string{base + "/operation-status/{handleId}", base + "/operation-results/{handleId}", base + "/operation-results/{handleId}/$value"}
+}
+
+// IsProtectedAsyncOperation identifies the supported synchronous job controls.
+func IsProtectedAsyncOperation(method, pattern string, linked bool) bool {
+	submit, poll := ProtectedAsyncOperationPatterns(linked)
+	switch method {
+	case http.MethodPost:
+		return slices.Contains(submit, pattern)
+	case http.MethodGet:
+		return slices.Contains(poll, pattern)
+	default:
+		return false
+	}
+}
+
+// LinkedElementAttachmentReadPattern identifies an addressed attachment through its enclosing Shell.
+const LinkedElementAttachmentReadPattern = LinkedElementReadPattern + "/attachment"
+
+// LinkedSubmodelReadPatterns lists the installed Shell-linked payload reads.
+func LinkedSubmodelReadPatterns() []string {
+	return []string{
+		LinkedSubmodelReferencePattern, LinkedSubmodelMetadataPattern, LinkedSubmodelPathsPattern, LinkedSubmodelValuePattern, LinkedSubmodelPattern,
+		LinkedElementMetadataPattern, LinkedElementReferencePattern, LinkedElementPathsPattern, LinkedElementFullPattern, LinkedElementValuePattern,
+		LinkedElementReadPattern, LinkedElementReadPattern + "/$metadata", LinkedElementReadPattern + "/$value",
+		LinkedElementReadPattern + "/$reference", LinkedElementReadPattern + "/$path", LinkedElementAttachmentReadPattern,
+	}
+}
+
+// IsLinkedSubmodelRead identifies the protected Shell-linked representations.
+func IsLinkedSubmodelRead(pattern string) bool {
+	return slices.Contains(LinkedSubmodelReadPatterns(), pattern)
+}
+
+// ShellAssetInformationPattern is the direct AssetInformation representation.
+const ShellAssetInformationPattern = "/shells/{aasIdentifier}/asset-information"
+
+// ShellThumbnailPattern is the direct download of the Shell's default thumbnail.
+const ShellThumbnailPattern = ShellAssetInformationPattern + "/thumbnail"
+
+// ShellReferencePagePattern is the direct list of Shell-owned Submodel references.
+const ShellReferencePagePattern = "/shells/{aasIdentifier}/submodel-refs"
+
+// ShellSubmodelReferencePattern addresses a Submodel reference owned by a Shell.
+const ShellSubmodelReferencePattern = ShellReferencePagePattern + "/{submodelIdentifier}"
+
+// AssetIDLookupPattern is the encoded SpecificAssetID search in Basic Discovery.
+const AssetIDLookupPattern = "/lookup/shells"
+
+// AssetLinkEntryPattern addresses the SpecificAssetIDs of one Discovery entry.
+const AssetLinkEntryPattern = "/lookup/shells/{aasIdentifier}"
+
+// AssetLinkLookupPattern is the read-semantic Basic Discovery lookup.
+const AssetLinkLookupPattern = "/lookup/shellsByAssetLink"
+
+// ShellDescriptorCollection is the registry collection of top-level Shell descriptors.
+const ShellDescriptorCollection = "/shell-descriptors"
+
+// ShellDescriptorPattern identifies the addressed AAS Registry read.
+const ShellDescriptorPattern = "/shell-descriptors/{aasIdentifier}"
+
+// EmbeddedSubmodelDescriptorCollection lists the Submodel Descriptors under one Shell Descriptor.
+const EmbeddedSubmodelDescriptorCollection = "/shell-descriptors/{aasIdentifier}/submodel-descriptors"
+
+// EmbeddedSubmodelDescriptorPattern addresses a Submodel Descriptor under one Shell Descriptor.
+const EmbeddedSubmodelDescriptorPattern = "/shell-descriptors/{aasIdentifier}/submodel-descriptors/{submodelIdentifier}"
+
+// SubmodelDescriptorPattern identifies the global descriptor point read in both registry services.
+const SubmodelDescriptorPattern = "/submodel-descriptors/{submodelIdentifier}"
+
+// ShellDescriptorQueryPattern identifies the AAS Registry query on top-level Shell descriptors.
+const ShellDescriptorQueryPattern = "/query/shell-descriptors"
+
+// SubmodelDescriptorQueryPattern identifies the global Registry query.
+const SubmodelDescriptorQueryPattern = "/query/submodel-descriptors"
+
+// ConceptDescriptionPattern identifies a Concept Description Repository point read.
+const ConceptDescriptionPattern = "/concept-descriptions/{cdIdentifier}"
+
+// ConceptDescriptionRecentChangesPattern identifies the Concept Description recent-changes projection.
+const ConceptDescriptionRecentChangesPattern = "/concept-descriptions/$recent-changes"
+
+// ConceptDescriptionQueryPattern identifies the Concept Description Repository query.
+const ConceptDescriptionQueryPattern = "/query/concept-descriptions"
+
+// IsProtectedShellRead identifies direct Shell representations backed by fixed scoped reads.
+func IsProtectedShellRead(pattern string) bool {
+	return pattern == ShellResourcePattern || pattern == ShellReferencePattern || pattern == ShellAssetInformationPattern ||
+		pattern == ShellReferencePagePattern || pattern == ShellThumbnailPattern
+}
+
+// ShellRecentChangesPattern identifies the ABAC-only Shell recent changes projection.
+const ShellRecentChangesPattern = "/shells/$recent-changes"
+
+// SubmodelHistoryPattern identifies an addressed historical read.
+const SubmodelHistoryPattern = "/submodels/{submodelIdentifier}/$history"
+
+// SubmodelRecentChangesPattern identifies the ABAC-only recent changes projection.
+const SubmodelRecentChangesPattern = "/submodels/$recent-changes"
+
+// IsProtectedSubmodelRead identifies GET routes served by the scoped reader.
+func IsProtectedSubmodelRead(pattern string) bool {
+	return IsProtectedSubmodelRoot(pattern) || IsProtectedElementRead(ElementReadPattern, pattern)
+}
+
+// IsProtectedSubmodelSigned identifies the ABAC-only signed Submodel reads.
+func IsProtectedSubmodelSigned(pattern string) bool {
+	return pattern == "/submodels/{submodelIdentifier}/$signed" || pattern == SubmodelRootValuePattern+"/$signed"
+}
+
+// IsProtectedSubmodelRoot identifies addressed Submodel representations requiring root access.
+func IsProtectedSubmodelRoot(pattern string) bool {
+	return pattern == "/submodels/{submodelIdentifier}" || pattern == SubmodelRootValuePattern ||
+		pattern == SubmodelReferencePattern || pattern == SubmodelMetadataPattern ||
+		pattern == SubmodelRootPathPattern || pattern == SubmodelElementPathPagePattern || pattern == SubmodelElementReferencePagePattern ||
+		pattern == SubmodelElementMetadataPagePattern || pattern == SubmodelElementFullPagePattern || pattern == SubmodelElementValuePagePattern
+}
+
+// IsProtectedSubmodelPage identifies the collection GETs that select visible members in PostgreSQL.
+func IsProtectedSubmodelPage(pattern string) bool {
+	return slices.Contains(ProtectedSubmodelPages(), pattern)
+}
+
+// ProtectedSubmodelPages lists the installed collection representations.
+func ProtectedSubmodelPages() []string {
+	return []string{"/submodels", "/submodels/$reference", "/submodels/$metadata", "/submodels/$value", "/submodels/$path"}
+}
+
+// IsProtectedElementRead checks an exact addressed route, including its representation suffix.
+func IsProtectedElementRead(base, path string) bool {
+	return path == base || path == base+"/$metadata" || path == base+"/$value" || path == base+"/$reference" || path == base+"/$path" || path == base+"/attachment"
+}
+
+// OperationFromContext returns the canonical operation attached by authorization middleware.
+func OperationFromContext(ctx context.Context) (RequestOperation, bool) {
+	op, ok := ctx.Value(requestOperationKey{}).(RequestOperation)
+	return op, ok
 }
 
 // ContextWithAuthorizationDecision stores an evaluated ABAC decision in ctx.

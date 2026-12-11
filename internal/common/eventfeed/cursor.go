@@ -55,6 +55,17 @@ func marshalCursor(data cursorData) (string, error) {
 }
 
 func decodeCursor(cursor string) (cursorData, error) {
+	data, err := decodeCursorPayload(cursor)
+	if err != nil {
+		return cursorData{}, err
+	}
+	if data.AfterSeq < 1 || data.Version < 0 || data.Version > 1 {
+		return cursorData{}, fmt.Errorf("EVENTFEED-CURSOR-FIELDS Cursor contains invalid content: %s", cursor)
+	}
+	return data, nil
+}
+
+func decodeCursorPayload(cursor string) (cursorData, error) {
 	raw := strings.TrimSpace(cursor)
 	if raw == "" {
 		return cursorData{}, fmt.Errorf("EVENTFEED-CURSOR-BLANK cursor must not be blank")
@@ -69,9 +80,6 @@ func decodeCursor(cursor string) (cursorData, error) {
 	var data cursorData
 	if err = json.Unmarshal(bytes, &data); err != nil {
 		return cursorData{}, fmt.Errorf("EVENTFEED-CURSOR-JSON Cursor contains invalid content: %s", cursor)
-	}
-	if data.AfterSeq < 1 || data.Version < 0 || data.Version > 1 {
-		return cursorData{}, fmt.Errorf("EVENTFEED-CURSOR-FIELDS Cursor contains invalid content: %s", cursor)
 	}
 	return data, nil
 }

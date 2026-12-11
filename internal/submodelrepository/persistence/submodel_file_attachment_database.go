@@ -37,6 +37,7 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 	submodelqueries "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/queries"
 	submodelelements "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/submodelElements"
 	persistenceutils "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/utils"
@@ -135,6 +136,14 @@ func (s *SubmodelDatabase) UploadFileAttachmentReaderWithHistory(
 	contentType string,
 	fallbackContentType string,
 ) error {
+	if s.protectedWriter != nil {
+		if history.MutationRecordingEnabled() {
+			return common.NewErrServiceUnavailable("SMREPO-UPLOADFILEHIST-RECORDING a qualified recorder is required")
+		}
+		return s.protectedWriter.PutFileAttachment(ctx, submodelID, idShortPath, file, binarycontent.UploadDeclaration{
+			FileName: fileName, ContentTypes: []string{contentType, fallbackContentType},
+		})
+	}
 	return common.ExecuteInTransaction(s.db, "SMREPO-UPLOADFILEHIST-STARTTX", "SMREPO-UPLOADFILEHIST-COMMIT", func(tx *sql.Tx) error {
 		return s.UploadFileAttachmentReaderWithHistoryInTransaction(ctx, tx, submodelID, idShortPath, file, fileName, contentType, fallbackContentType)
 	})
@@ -222,6 +231,11 @@ func (s *SubmodelDatabase) recordFileUploadMutationTx(ctx context.Context, tx *s
 	)
 }
 
+// ReadProtectedAttachment reads only the visible attachment bound to the signed request.
+func (s *SubmodelDatabase) ReadProtectedAttachment(ctx context.Context, submodelID, idShortPath string) (dbpolicy.Attachment, error) {
+	return s.protectedReader.ReadAttachment(ctx, s.db, submodelID, idShortPath)
+}
+
 // DownloadFileAttachmentWithContext resolves canonical content through the owning File SME.
 func (s *SubmodelDatabase) DownloadFileAttachmentWithContext(ctx context.Context, submodelID string, idShortPath string) ([]byte, string, string, error) {
 	fileHandler := submodelelements.NewPostgreSQLFileHandler(s.readDB(ctx))
@@ -275,8 +289,30 @@ func (s *SubmodelDatabase) ensureFileAttachmentReadVisible(ctx context.Context, 
 	return nil
 }
 
+// FileAttachmentPutAdmission checks direct and Shell-linked attachment PUT on the restricted writer.
+func (s *SubmodelDatabase) FileAttachmentPutAdmission() func(context.Context) (bool, error) {
+	if s.protectedWriter == nil {
+		return nil
+	}
+	return s.protectedWriter.HasFileAttachmentPutGrant
+}
+
+// FileAttachmentDeleteAdmission checks direct and Shell-linked attachment DELETE on the restricted writer.
+func (s *SubmodelDatabase) FileAttachmentDeleteAdmission() func(context.Context) (bool, error) {
+	if s.protectedWriter == nil {
+		return nil
+	}
+	return s.protectedWriter.HasFileAttachmentDeleteGrant
+}
+
 // DeleteFileAttachmentWithHistory deletes attachment content and appends the current Submodel snapshot atomically.
 func (s *SubmodelDatabase) DeleteFileAttachmentWithHistory(ctx context.Context, submodelID string, idShortPath string) error {
+	if s.protectedWriter != nil {
+		if history.MutationRecordingEnabled() {
+			return common.NewErrServiceUnavailable("SMREPO-DELETEFILEHIST-RECORDING a qualified recorder is required")
+		}
+		return s.protectedWriter.DeleteFileAttachment(ctx, submodelID, idShortPath)
+	}
 	fileHandler := submodelelements.NewPostgreSQLFileHandler(s.db)
 
 	return common.ExecuteInTransaction(s.db, "SMREPO-DELETEFILEHIST-STARTTX", "SMREPO-DELETEFILEHIST-COMMIT", func(tx *sql.Tx) error {

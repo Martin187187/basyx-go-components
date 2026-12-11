@@ -48,6 +48,7 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/pagination"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 )
 
 // PostgreSQLDiscoveryDatabase provides PostgreSQL-based persistence for the Discovery Service.
@@ -56,8 +57,10 @@ import (
 // using connection pooling for efficient database access. The database schema can be initialized
 // on startup via the provided schema path.
 type PostgreSQLDiscoveryDatabase struct {
-	writerDB *sql.DB
-	readerDB *sql.DB
+	writerDB        *sql.DB
+	readerDB        *sql.DB
+	protectedReader *dbpolicy.Reader
+	protectedWriter *dbpolicy.Writer
 }
 
 // NewPostgreSQLDiscoveryBackendFromDB creates a new backend instance from an existing DB pool.
@@ -100,6 +103,9 @@ func (p *PostgreSQLDiscoveryDatabase) readDB(ctx context.Context) *sql.DB {
 // read-only operations. If the AAS identifier is not found in the database, an ErrNotFound
 // error is returned.
 func (p *PostgreSQLDiscoveryDatabase) GetAllAssetLinks(ctx context.Context, aasID string) ([]types.ISpecificAssetID, error) {
+	if p.protectedReader != nil {
+		return p.getProtectedAssetLinks(ctx, aasID)
+	}
 	var links []types.ISpecificAssetID
 	err := common.ExecuteInReadTransaction(ctx, p.readDB(ctx), "DISC-GETASSETLINKS-STARTTX", "DISC-GETASSETLINKS-COMMIT", func(tx *sql.Tx) error {
 		var txErr error
@@ -118,6 +124,11 @@ func (p *PostgreSQLDiscoveryDatabase) GetAllAssetLinks(ctx context.Context, aasI
 	return links, nil
 }
 
+// SetProtectedWriter attaches the scope-bound database writer to mutation handlers.
+func (p *PostgreSQLDiscoveryDatabase) SetProtectedWriter(writer *dbpolicy.Writer) {
+	p.protectedWriter = writer
+}
+
 // DeleteAllAssetLinks deletes an AAS identifier and all its associated asset links.
 //
 // This method removes the AAS identifier record from the database, which cascades to
@@ -132,6 +143,9 @@ func (p *PostgreSQLDiscoveryDatabase) GetAllAssetLinks(ctx context.Context, aasI
 // The deletion is performed atomically. If the AAS identifier is not found (no rows affected),
 // an ErrNotFound error is returned.
 func (p *PostgreSQLDiscoveryDatabase) DeleteAllAssetLinks(ctx context.Context, aasID string) error {
+	if p.protectedWriter != nil {
+		return p.deleteProtectedAssetLinks(ctx, aasID)
+	}
 	err := descriptors.WithTx(ctx, p.writerDB, func(tx *sql.Tx) error {
 		if err := descriptors.AuthorizeDiscoveryDeleteTx(ctx, tx, aasID); err != nil {
 			return err
@@ -148,6 +162,20 @@ func (p *PostgreSQLDiscoveryDatabase) DeleteAllAssetLinks(ctx context.Context, a
 		}
 		return descriptors.TouchDiscoveryEntryTx(ctx, tx, aasID, conditional.OpDelete)
 	})
+	if err != nil {
+		return discoveryWriteError(ctx, err, "DISCOVERY-DELETE-EXECQUERY", "Failed to delete AAS identifier. See console for information.")
+	}
+	return nil
+}
+
+func (p *PostgreSQLDiscoveryDatabase) deleteProtectedAssetLinks(ctx context.Context, aasID string) error {
+	err := p.protectedWriter.DeleteResource(ctx, auth.AssetIDLookupPattern, aasID)
+	if common.IsErrNotFound(err) {
+		return common.NewErrNotFound(fmt.Sprintf("AAS identifier %s not found. See console for information.", aasID))
+	}
+	if common.IsErrDenied(err) || common.IsErrServiceUnavailable(err) {
+		return err
+	}
 	if err != nil {
 		return discoveryWriteError(ctx, err, "DISCOVERY-DELETE-EXECQUERY", "Failed to delete AAS identifier. See console for information.")
 	}
@@ -184,6 +212,9 @@ func discoveryWriteError(ctx context.Context, err error, code string, message st
 //
 // The use of COPY FROM makes this method highly efficient even for large numbers of asset links.
 func (p *PostgreSQLDiscoveryDatabase) CreateAllAssetLinks(ctx context.Context, aasID string, specificAssetIDs []types.ISpecificAssetID) error {
+	if p.protectedWriter != nil {
+		return p.writeProtectedAssetLinks(ctx, aasID, specificAssetIDs, false)
+	}
 	if err := descriptors.ReplaceSpecificAssetIDsByAASIdentifier(ctx, p.writerDB, aasID, specificAssetIDs); err != nil {
 		return discoveryWriteError(ctx, err, "DISCOVERY-CREATE-EXECQUERY", "Failed to store specific asset IDs. See console for information.")
 	}
@@ -192,6 +223,9 @@ func (p *PostgreSQLDiscoveryDatabase) CreateAllAssetLinks(ctx context.Context, a
 
 // AddAllAssetLinks appends missing asset links for an existing aas identifier.
 func (p *PostgreSQLDiscoveryDatabase) AddAllAssetLinks(ctx context.Context, aasID string, specificAssetIDs []types.ISpecificAssetID) error {
+	if p.protectedWriter != nil {
+		return p.writeProtectedAssetLinks(ctx, aasID, specificAssetIDs, true)
+	}
 	if err := descriptors.AddSpecificAssetIDsByAASIdentifier(ctx, p.writerDB, aasID, specificAssetIDs); err != nil {
 		return discoveryWriteError(ctx, err, "DISCOVERY-ADD-EXECQUERY", "Failed to store specific asset IDs. See console for information.")
 	}

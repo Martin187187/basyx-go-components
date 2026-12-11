@@ -44,6 +44,7 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/asyncjob"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/asyncupload"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 	openapi "github.com/eclipse-basyx/basyx-go-components/pkg/aasxfileserverapi/go"
 )
 
@@ -62,8 +63,11 @@ type AASXFileServerAPIAPIService struct {
 	backend        *persistence.AASXFileServerDatabase
 	packageCreator aasxPackageCreator
 	asyncJobs      *asyncjob.Manager
-	asyncUploads   *asyncupload.Store
+	acceptAsync    aasxAsyncAcceptance
+	scopedAsync    bool
 }
+
+type aasxAsyncAcceptance func(context.Context, common.StagedUpload, []string, string, asyncjob.StartOptions, openapi.BaseOperationResult) (string, common.StagedUpload, error)
 
 // AASXFileServerServiceOption configures optional service capabilities.
 type AASXFileServerServiceOption func(*AASXFileServerAPIAPIService)
@@ -72,7 +76,23 @@ type AASXFileServerServiceOption func(*AASXFileServerAPIAPIService)
 func WithAsyncPackageUploads(manager *asyncjob.Manager, uploads *asyncupload.Store) AASXFileServerServiceOption {
 	return func(service *AASXFileServerAPIAPIService) {
 		service.asyncJobs = manager
-		service.asyncUploads = uploads
+		if uploads != nil {
+			service.acceptAsync = func(ctx context.Context, file common.StagedUpload, _ []string, _ string, opts asyncjob.StartOptions, result openapi.BaseOperationResult) (string, common.StagedUpload, error) {
+				handle, pending, err := uploads.Accept(ctx, manager, file, auth.OwnerKeyFromContext(ctx), opts, result)
+				return handle, pending, err
+			}
+		}
+	}
+}
+
+// WithScopedAsyncPackageUploads enables the protected queue and staged package writer.
+func WithScopedAsyncPackageUploads(jobs *dbpolicy.AASXAsyncJobs) AASXFileServerServiceOption {
+	return func(service *AASXFileServerAPIAPIService) {
+		service.asyncJobs = jobs.Manager
+		service.scopedAsync = true
+		service.acceptAsync = func(ctx context.Context, file common.StagedUpload, aasIDs []string, name string, opts asyncjob.StartOptions, _ openapi.BaseOperationResult) (string, common.StagedUpload, error) {
+			return persistence.AcceptScopedAsyncPackage(ctx, jobs, file, opts, aasIDs, name)
+		}
 	}
 }
 
@@ -127,6 +147,9 @@ func (s *AASXFileServerAPIAPIService) GetAllAASXPackageIds(ctx context.Context, 
 		if common.IsErrBadRequest(err) {
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
 		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ListPackages"), nil
+		}
 		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "ListPackages"), nil
 	}
 
@@ -179,6 +202,12 @@ func (s *AASXFileServerAPIAPIService) PostAASXPackage(ctx context.Context, file 
 		if common.IsErrBadRequest(err) {
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
 		}
+		if common.IsErrDenied(err) {
+			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
+		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "CreatePackage"), nil
+		}
 		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "CreatePackage"), nil
 	}
 
@@ -192,7 +221,7 @@ func (s *AASXFileServerAPIAPIService) PostAsyncAASXPackage(ctx context.Context, 
 		return newAPIErrorResponse(errors.New("multipart form field 'file' is required"), http.StatusBadRequest, operation, "MissingFile"), nil
 	}
 
-	if s.asyncJobs == nil || s.asyncUploads == nil {
+	if s.asyncJobs == nil || s.acceptAsync == nil {
 		return newAPIErrorResponse(errors.New("asynchronous package persistence is not configured"), http.StatusInternalServerError, operation, "NotConfigured"), nil
 	}
 	releaseExecutionSlot, acquired := s.asyncJobs.AcquireExecutionSlot(ctx)
@@ -206,11 +235,11 @@ func (s *AASXFileServerAPIAPIService) PostAsyncAASXPackage(ctx context.Context, 
 		ExecutionState: openapi.EXECUTIONSTATE_COMPLETED,
 		Success:        true,
 	}
-	handleID, durableUpload, err := s.asyncUploads.Accept(
+	handleID, durableUpload, err := s.acceptAsync(
 		executionCtx,
-		s.asyncJobs,
 		file,
-		auth.OwnerKeyFromContext(ctx),
+		aasIDs,
+		fileName,
 		asyncjob.StartOptions{JobKind: asyncPackageJobKind, ExecutionDeadline: time.Now().UTC().Add(asyncPackageExecutionTime)},
 		successResult,
 	)
@@ -290,8 +319,15 @@ func (s *AASXFileServerAPIAPIService) asyncRecord(ctx context.Context, handleID 
 		err := errors.New("asynchronous package persistence is not configured")
 		return asyncjob.Record{}, newAPIErrorResponse(err, http.StatusInternalServerError, operation, "NotConfigured"), false
 	}
-	record, found, err := s.asyncJobs.GetForOwner(ctx, handleID, auth.OwnerKeyFromContext(ctx))
+	owner := auth.OwnerKeyFromContext(ctx)
+	if s.scopedAsync {
+		owner = auth.ScopedJobOwnerKey(auth.ClaimsFromContext(ctx))
+	}
+	record, found, err := s.asyncJobs.GetForOwner(ctx, handleID, owner)
 	if err != nil {
+		if s.scopedAsync && common.IsPostgresErrorCode(err, "42501") {
+			return asyncjob.Record{}, newAPIErrorResponse(common.NewErrDenied("access denied"), http.StatusForbidden, operation, "Denied"), false
+		}
 		response := asyncInternalErrorResponse(
 			ctx,
 			err,
@@ -386,6 +422,8 @@ func mapAsyncAcceptanceError(ctx context.Context, err error, operation string) o
 		return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
 	case common.IsErrConflict(err):
 		return newAPIErrorResponse(err, http.StatusConflict, operation, "Conflict")
+	case common.IsErrDenied(err):
+		return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied")
 	default:
 		return asyncInternalErrorResponse(
 			ctx,
@@ -434,6 +472,9 @@ func (s *AASXFileServerAPIAPIService) GetAASXByPackageId(ctx context.Context, pa
 		}
 		if common.IsErrBadRequest(err) {
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "GetPackageByID"), nil
 		}
 		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetPackageByID"), nil
 	}
@@ -486,6 +527,9 @@ func (s *AASXFileServerAPIAPIService) PutAASXByPackageId(ctx context.Context, pa
 		if common.IsErrDenied(err) {
 			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
 		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "PutPackage"), nil
+		}
 		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "PutPackage"), nil
 	}
 
@@ -512,6 +556,12 @@ func (s *AASXFileServerAPIAPIService) DeleteAASXByPackageId(ctx context.Context,
 		}
 		if common.IsErrBadRequest(err) {
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+		}
+		if common.IsErrDenied(err) {
+			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
+		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "DeletePackage"), nil
 		}
 		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "DeletePackage"), nil
 	}

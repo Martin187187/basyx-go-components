@@ -87,7 +87,7 @@ func runServer(ctx context.Context, configPath string) error {
 
 	slog.InfoContext(ctx, "connecting to PostgreSQL")
 
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "companylookupservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenCompanyLookupPools(ctx, cfg)
 	if err != nil {
 		slog.ErrorContext(ctx, "database connection failed", "error.code", "COMPANYLOOKUP-DB-CONNECT", "error", err)
 		return err
@@ -98,7 +98,7 @@ func runServer(ctx context.Context, configPath string) error {
 		}
 	}()
 	sharedDB := pools.Writer
-	companyLookupDatabase, err := companylookuppostgresql.NewPostgreSQLCompanyLookupBackendFromPools(pools.Writer, pools.Reader, cfg.Server.CacheEnabled)
+	companyLookupDatabase, err := companylookuppostgresql.NewPublicCompanyLookupBackend(pools.Writer, pools.Reader, cfg.Server.CacheEnabled, cfg.PolicyEnforcementEnabled)
 	if err != nil {
 		slog.ErrorContext(ctx, "company lookup persistence initialization failed", "error.code", "COMPANYLOOKUP-DB-INIT", "error", err)
 		return err
@@ -114,7 +114,7 @@ func runServer(ctx context.Context, configPath string) error {
 
 	base := common.NormalizeBasePath(cfg.Server.ContextPath)
 
-	// === Protected API Subrouter ===
+	// Standalone Company Lookup intentionally exposes its five business operations publicly.
 	apiRouter := chi.NewRouter()
 	conditionalGuard := common.NewConditionalGuard(cfg)
 	common.ConfigureAPIRouter(apiRouter, "CompanyLookupService")
@@ -132,7 +132,7 @@ func runServer(ctx context.Context, configPath string) error {
 		apiRouter.Method(rt.Method, rt.Pattern, conditionalGuard.Wrap(rt.Pattern, rt.HandlerFunc))
 	}
 
-	// Mount protected API under base path
+	// Mount the API under the configured base path.
 	r.Mount(base, apiRouter)
 
 	addr := common.ServerAddress(cfg.Server)

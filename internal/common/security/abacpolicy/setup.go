@@ -33,7 +33,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
@@ -44,37 +43,38 @@ import (
 )
 
 type managementRoute struct {
-	method  string
-	pattern string
-	handler func(*Repository) http.HandlerFunc
+	method          string
+	pattern         string
+	handler         func(*Repository) http.HandlerFunc
+	signedOperation bool
 }
 
 const maxManagementRequestBodyBytes = 10 << 20
 
 var managementRoutes = []managementRoute{
-	{method: http.MethodGet, pattern: "/", handler: listVersionsHandler},
-	{method: http.MethodPost, pattern: "/", handler: importPolicyHandler},
-	{method: http.MethodGet, pattern: "/{versionID}", handler: getVersionHandler},
-	{method: http.MethodPost, pattern: "/{versionID}/clone", handler: cloneVersionHandler},
-	{method: http.MethodPost, pattern: "/{versionID}/validate", handler: validateVersionHandler},
-	{method: http.MethodPost, pattern: "/{versionID}/activate", handler: activateVersionHandler},
-	{method: http.MethodPost, pattern: "/{versionID}/reject", handler: rejectVersionHandler},
-	{method: http.MethodGet, pattern: "/{versionID}/rules", handler: listRulesHandler},
-	{method: http.MethodPost, pattern: "/{versionID}/rules", handler: createRuleHandler},
-	{method: http.MethodGet, pattern: "/{versionID}/rules/{ruleIndex}", handler: getRuleHandler},
-	{method: http.MethodPut, pattern: "/{versionID}/rules/{ruleIndex}", handler: replaceRuleHandler},
-	{method: http.MethodPatch, pattern: "/{versionID}/rules/{ruleIndex}", handler: patchRuleHandler},
-	{method: http.MethodDelete, pattern: "/{versionID}/rules/{ruleIndex}", handler: deleteRuleHandler},
-	{method: http.MethodPost, pattern: "/{versionID}/rules/{ruleIndex}/duplicate", handler: duplicateRuleHandler},
-	{method: http.MethodPost, pattern: "/{versionID}/rules/{ruleIndex}/move", handler: moveRuleHandler},
-	{method: http.MethodPut, pattern: "/{versionID}/rules/{ruleIndex}/enabled", handler: setRuleEnabledHandler},
-	{method: http.MethodGet, pattern: "/{versionID}/definitions", handler: listDefinitionsHandler},
-	{method: http.MethodGet, pattern: "/{versionID}/definitions/{kind}", handler: listDefinitionsByKindHandler},
-	{method: http.MethodPost, pattern: "/{versionID}/definitions/{kind}", handler: createDefinitionHandler},
-	{method: http.MethodGet, pattern: "/{versionID}/definitions/{kind}/{name}", handler: getDefinitionHandler},
-	{method: http.MethodPut, pattern: "/{versionID}/definitions/{kind}/{name}", handler: replaceDefinitionHandler},
-	{method: http.MethodPatch, pattern: "/{versionID}/definitions/{kind}/{name}", handler: patchDefinitionHandler},
-	{method: http.MethodDelete, pattern: "/{versionID}/definitions/{kind}/{name}", handler: deleteDefinitionHandler},
+	{method: http.MethodGet, pattern: "/", handler: listVersionsHandler, signedOperation: true},
+	{method: http.MethodPost, pattern: "/", handler: importPolicyHandler, signedOperation: true},
+	{method: http.MethodGet, pattern: "/{versionID}", handler: getVersionHandler, signedOperation: true},
+	{method: http.MethodPost, pattern: "/{versionID}/clone", handler: cloneVersionHandler, signedOperation: true},
+	{method: http.MethodPost, pattern: "/{versionID}/validate", handler: validateVersionHandler, signedOperation: true},
+	{method: http.MethodPost, pattern: "/{versionID}/activate", handler: activateVersionHandler, signedOperation: true},
+	{method: http.MethodPost, pattern: "/{versionID}/reject", handler: rejectVersionHandler, signedOperation: true},
+	{method: http.MethodGet, pattern: "/{versionID}/rules", handler: listRulesHandler, signedOperation: true},
+	{method: http.MethodPost, pattern: "/{versionID}/rules", handler: createRuleHandler, signedOperation: true},
+	{method: http.MethodGet, pattern: "/{versionID}/rules/{ruleIndex}", handler: getRuleHandler, signedOperation: true},
+	{method: http.MethodPut, pattern: "/{versionID}/rules/{ruleIndex}", handler: replaceRuleHandler, signedOperation: true},
+	{method: http.MethodPatch, pattern: "/{versionID}/rules/{ruleIndex}", handler: patchRuleHandler, signedOperation: true},
+	{method: http.MethodDelete, pattern: "/{versionID}/rules/{ruleIndex}", handler: deleteRuleHandler, signedOperation: true},
+	{method: http.MethodPost, pattern: "/{versionID}/rules/{ruleIndex}/duplicate", handler: duplicateRuleHandler, signedOperation: true},
+	{method: http.MethodPost, pattern: "/{versionID}/rules/{ruleIndex}/move", handler: moveRuleHandler, signedOperation: true},
+	{method: http.MethodPut, pattern: "/{versionID}/rules/{ruleIndex}/enabled", handler: setRuleEnabledHandler, signedOperation: true},
+	{method: http.MethodGet, pattern: "/{versionID}/definitions", handler: listDefinitionsHandler, signedOperation: true},
+	{method: http.MethodGet, pattern: "/{versionID}/definitions/{kind}", handler: listDefinitionsByKindHandler, signedOperation: true},
+	{method: http.MethodPost, pattern: "/{versionID}/definitions/{kind}", handler: createDefinitionHandler, signedOperation: true},
+	{method: http.MethodGet, pattern: "/{versionID}/definitions/{kind}/{name}", handler: getDefinitionHandler, signedOperation: true},
+	{method: http.MethodPut, pattern: "/{versionID}/definitions/{kind}/{name}", handler: replaceDefinitionHandler, signedOperation: true},
+	{method: http.MethodPatch, pattern: "/{versionID}/definitions/{kind}/{name}", handler: patchDefinitionHandler, signedOperation: true},
+	{method: http.MethodDelete, pattern: "/{versionID}/definitions/{kind}/{name}", handler: deleteDefinitionHandler, signedOperation: true},
 }
 
 // SetupSecurityWithABACRepository loads DB-backed ABAC and installs middleware.
@@ -118,6 +118,10 @@ func SetupSecurityWithABACRepositoryAndExtensions(
 	if err != nil {
 		return nil, err
 	}
+	repo.checkRevision = cfg.PolicyEnforcementEnabled
+	if err = repo.configureManagement(ctx, cfg, serviceType); err != nil {
+		return nil, err
+	}
 	mode, err := resolvePolicyFileImportMode(cfg.ABAC.PolicyFileImport, serviceType)
 	if err != nil {
 		return nil, err
@@ -127,6 +131,9 @@ func SetupSecurityWithABACRepositoryAndExtensions(
 	}
 	if err = auth.SetupSecurityWithExtensions(ctx, cfg, r, repo, extensions, claimsMiddleware...); err != nil {
 		return nil, err
+	}
+	if repo.checkRevision {
+		go repo.watchActiveRevision(ctx)
 	}
 	return repo, nil
 }
@@ -166,78 +173,16 @@ func ExemptManagementMutationRoutesIfEnabled(cfg *common.Config, guard *history.
 	}
 }
 
-func resolvePolicyFileImportMode(configuredMode string, serviceScope string) (string, error) {
-	mode := strings.ToLower(strings.TrimSpace(configuredMode))
-	if mode == "" {
-		return defaultPolicyFileImportMode(serviceScope), nil
-	}
-	switch mode {
-	case common.ABACPolicyFileImportAlways, common.ABACPolicyFileImportIfMissing, common.ABACPolicyFileImportNever:
-		return mode, nil
-	default:
-		return "", common.NewErrBadRequest("ABACPOLICY-STARTUP-IMPORTMODE unsupported abac.policyFileImport " + configuredMode)
-	}
-}
-
-func defaultPolicyFileImportMode(serviceScope string) string {
-	if strings.EqualFold(strings.TrimSpace(serviceScope), "digitaltwinregistryservice") {
-		return common.ABACPolicyFileImportAlways
-	}
-	return common.ABACPolicyFileImportIfMissing
-}
-
-func initializeRepository(ctx context.Context, repo *Repository, modelPath string, serviceScope string, mode string) error {
-	switch mode {
-	case common.ABACPolicyFileImportAlways:
-		return importStartupFile(ctx, repo, modelPath, serviceScope)
-	case common.ABACPolicyFileImportIfMissing:
-		return importStartupFileIfMissing(ctx, repo, modelPath, serviceScope)
-	case common.ABACPolicyFileImportNever:
-		return repo.RefreshActiveModel(ctx)
-	default:
-		return common.NewErrBadRequest("ABACPOLICY-STARTUP-IMPORTMODE unsupported abac.policyFileImport " + mode)
-	}
-}
-
-func importStartupFileIfMissing(ctx context.Context, repo *Repository, modelPath string, serviceScope string) error {
-	hasActive, err := repo.HasActivePolicy(ctx)
-	if err != nil {
-		return err
-	}
-	if hasActive {
-		return repo.RefreshActiveModel(ctx)
-	}
-	return importStartupFile(ctx, repo, modelPath, serviceScope)
-}
-
-func importStartupFile(ctx context.Context, repo *Repository, modelPath string, serviceScope string) error {
-	if strings.TrimSpace(modelPath) == "" {
-		return common.NewErrBadRequest("ABACPOLICY-STARTUP-MODELPATH abac.modelPath is required for startup policy file import")
-	}
-	//nolint:gosec // abac.modelPath is trusted service configuration, not request input.
-	data, err := os.ReadFile(modelPath)
-	if err != nil {
-		return common.NewInternalServerError("ABACPOLICY-STARTUP-READFILE " + err.Error())
-	}
-	systemCtx := history.ContextWithSystemAudit(ctx, history.SystemAuditOptions{
-		ActorSubject: "system:abac-preconfiguration",
-		ActorIssuer:  "basyx:" + serviceScope,
-		ClientID:     serviceScope,
-		Operation:    "ABACPreconfiguration",
-		Endpoint:     "startup:abac-preconfiguration",
-		HTTPMethod:   history.AuditHTTPMethodSystem,
-		IDPrefix:     "abac-preconfiguration",
-	})
-	_, err = repo.ImportStartupPolicy(systemCtx, data, modelPath)
-	return err
-}
-
 // RegisterManagementRoutes mounts the ABAC policy management API.
 //
 // Routes are mounted below /security/abac. Callers are
 // responsible for installing OIDC/ABAC middleware before this function is called
 // so the active policy protects the management API itself.
 func RegisterManagementRoutes(r chi.Router, repo *Repository) {
+	if repo.limitedManagement {
+		registerLimitedManagement(r, repo)
+		return
+	}
 	r.Get(managementActivePath, activePolicyHandler(repo))
 	r.Get(managementActiveRulesPath, activePolicyRulesHandler(repo))
 	r.Route(managementBasePath, func(policyRouter chi.Router) {
@@ -266,21 +211,21 @@ func isManagementMutation(method string) bool {
 func listVersionsHandler(repo *Repository) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		versions, err := repo.ListPolicyVersions(r.Context())
-		writeResult(w, versions, err, http.StatusOK)
+		writeManagementResult(w, repo, versions, err, http.StatusOK)
 	}
 }
 
 func activePolicyHandler(repo *Repository) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		version, err := repo.GetActivePolicyVersion(r.Context())
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
 func activePolicyRulesHandler(repo *Repository) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rules, err := repo.ListActiveRules(r.Context())
-		writeResult(w, rules, err, http.StatusOK)
+		writeManagementResult(w, repo, rules, err, http.StatusOK)
 	}
 }
 
@@ -302,7 +247,7 @@ func importPolicyHandler(repo *Repository) http.HandlerFunc {
 		} else {
 			version, err = repo.ImportPolicy(r.Context(), request.Policy, request.SourceRef)
 		}
-		writeResult(w, version, err, http.StatusCreated)
+		writeManagementResult(w, repo, version, err, http.StatusCreated)
 	}
 }
 
@@ -313,7 +258,7 @@ func getVersionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.GetPolicyVersion(r.Context(), versionID)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -324,7 +269,7 @@ func cloneVersionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.ClonePolicyVersion(r.Context(), versionID)
-		writeResult(w, version, err, http.StatusCreated)
+		writeManagementResult(w, repo, version, err, http.StatusCreated)
 	}
 }
 
@@ -335,7 +280,7 @@ func validateVersionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		result, err := repo.ValidatePolicy(r.Context(), versionID)
-		writeResult(w, result, err, http.StatusOK)
+		writeManagementResult(w, repo, result, err, http.StatusOK)
 	}
 }
 
@@ -346,8 +291,16 @@ func activateVersionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.ActivatePolicy(r.Context(), versionID)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
+}
+
+func writeManagementResult(w http.ResponseWriter, repo *Repository, body any, err error, status int) {
+	if repo.limitedManagement && common.IsErrDenied(err) {
+		common.WriteRouterNotFound(w, "SubmodelRepositoryService")
+		return
+	}
+	writeResult(w, body, err, status)
 }
 
 func rejectVersionHandler(repo *Repository) http.HandlerFunc {
@@ -357,7 +310,7 @@ func rejectVersionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.RejectPolicy(r.Context(), versionID)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -368,7 +321,7 @@ func listRulesHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		rules, err := repo.ListRules(r.Context(), versionID)
-		writeResult(w, rules, err, http.StatusOK)
+		writeManagementResult(w, repo, rules, err, http.StatusOK)
 	}
 }
 
@@ -379,11 +332,15 @@ func getRuleHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		rules, err := repo.ListRules(r.Context(), versionID)
+		if repo.limitedManagement {
+			// PostgreSQL selects the signed one-based position before returning any rule rows.
+			ruleIndex = 1
+		}
 		if err == nil {
 			err = validateRuleIndex(ruleIndex, len(rules))
 		}
 		if err != nil {
-			writeError(w, err)
+			writeManagementResult(w, repo, nil, err, http.StatusOK)
 			return
 		}
 		writeJSON(w, rules[ruleIndex-1], http.StatusOK)
@@ -402,7 +359,7 @@ func createRuleHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.CreateRule(r.Context(), versionID, request)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -418,7 +375,7 @@ func replaceRuleHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.ReplaceRule(r.Context(), versionID, ruleIndex, raw)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -434,7 +391,7 @@ func patchRuleHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.PatchRule(r.Context(), versionID, ruleIndex, raw)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -445,7 +402,7 @@ func deleteRuleHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.DeleteRule(r.Context(), versionID, ruleIndex)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -461,7 +418,7 @@ func duplicateRuleHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.DuplicateRule(r.Context(), versionID, ruleIndex, request.Position)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -477,7 +434,7 @@ func moveRuleHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.MoveRule(r.Context(), versionID, ruleIndex, request.Position)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -493,7 +450,7 @@ func setRuleEnabledHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.SetRuleEnabled(r.Context(), versionID, ruleIndex, request.Enabled)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -504,7 +461,7 @@ func listDefinitionsHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		definitions, err := repo.ListDefinitions(r.Context(), versionID)
-		writeResult(w, definitions, err, http.StatusOK)
+		writeManagementResult(w, repo, definitions, err, http.StatusOK)
 	}
 }
 
@@ -515,7 +472,7 @@ func listDefinitionsByKindHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		definitions, err := repo.ListDefinitionsByKind(r.Context(), versionID, kind)
-		writeResult(w, definitions, err, http.StatusOK)
+		writeManagementResult(w, repo, definitions, err, http.StatusOK)
 	}
 }
 
@@ -531,7 +488,7 @@ func createDefinitionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.CreateDefinition(r.Context(), versionID, kind, raw)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -542,7 +499,7 @@ func getDefinitionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		definition, err := repo.GetDefinition(r.Context(), versionID, kind, name)
-		writeResult(w, definition, err, http.StatusOK)
+		writeManagementResult(w, repo, definition, err, http.StatusOK)
 	}
 }
 
@@ -558,7 +515,7 @@ func replaceDefinitionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.ReplaceDefinition(r.Context(), versionID, kind, name, raw)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -574,7 +531,7 @@ func patchDefinitionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.PatchDefinition(r.Context(), versionID, kind, name, raw)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 
@@ -585,7 +542,7 @@ func deleteDefinitionHandler(repo *Repository) http.HandlerFunc {
 			return
 		}
 		version, err := repo.DeleteDefinition(r.Context(), versionID, kind, name)
-		writeResult(w, version, err, http.StatusOK)
+		writeManagementResult(w, repo, version, err, http.StatusOK)
 	}
 }
 

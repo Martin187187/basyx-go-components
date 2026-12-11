@@ -383,7 +383,7 @@ func executeAsyncDelegationAndGetResult(t *testing.T, delegationURL string, time
 	require.True(t, sut.tryAcquireAsyncDelegationSlot())
 
 	ctx := contextWithABACDisabled(t)
-	sut.executePreparedOperationAsync(ctx, handleID, delegationURL, nil, timeout, "InvokeOperationAsync")
+	sut.executePreparedOperationAsync(ctx, handleID, "", preparedOperationDelegation{delegationURL: delegationURL, timeout: timeout}, nil, "InvokeOperationAsync")
 	response, err := sut.GetOperationAsyncResult(ctx, common.EncodeString(decodedSubmodelID), "Ops.Add", handleID)
 
 	require.NoError(t, err)

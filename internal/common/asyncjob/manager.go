@@ -95,7 +95,8 @@ type StartOptions struct {
 	ExecutionDeadline time.Time
 }
 
-type recordStore interface {
+// RecordStore is the persistent lifecycle of one manager.
+type RecordStore interface {
 	Create(context.Context, string, Record) error
 	Get(context.Context, string, string, string) (Record, bool, error)
 	Transition(context.Context, string, string, string, Record, time.Time) (bool, error)
@@ -114,7 +115,7 @@ type executionSlotLeaseContextKey struct{}
 
 // Manager coordinates asynchronous job lifecycles through a shared store.
 type Manager struct {
-	store               recordStore
+	store               RecordStore
 	prefix              string
 	workerID            string
 	ttl                 time.Duration
@@ -166,7 +167,74 @@ func NewPostgresManager(
 	prefix string,
 	ttl time.Duration,
 ) (*Manager, error) {
-	return newPostgresManager(ctx, db, prefix, ttl, defaultMaximumConcurrentExecutions)
+	return newPostgresManager(ctx, db, prefix, ttl, defaultMaximumConcurrentExecutions, true)
+}
+
+// Scoped job manager prefixes preserve the public service routing.
+const (
+	RegistryDescriptorJobs    = "AASR-BULK"
+	DTRDescriptorJobs         = "DTR-BULK"
+	EnvironmentDescriptorJobs = "AASENV-BULK"
+	SubmodelDescriptorJobs    = "SMR-BULK"
+	AASXUploadJobs            = "AASXFS-UPLOAD"
+	DelegatedOperationJobs    = "SMREPO-ASYNC"
+	EnvironmentUploadJobs     = "AASENV-UPLOAD"
+)
+
+// NewScopedDescriptorManager starts the Registry manager with the signed job store.
+func NewScopedDescriptorManager(ctx context.Context, prefix string, store func(workerID string) RecordStore) (*Manager, error) {
+	if ctx == nil || store == nil || !isScopedDescriptorManager(prefix) {
+		return nil, errors.New("ASYNCJOB-SCOPEDDESCRIPTOR-INPUT a lifecycle, Registry prefix and signed store are required")
+	}
+	return newScopedManager(ctx, prefix, defaultMaximumConcurrentExecutions, store)
+}
+
+// NewScopedAASXUploadManager starts the AASX upload manager with its scoped signed store.
+func NewScopedAASXUploadManager(ctx context.Context, capacity int, store func(workerID string) RecordStore) (*Manager, error) {
+	return newScopedUploadManager(ctx, AASXUploadJobs, capacity, store)
+}
+
+// NewScopedEnvironmentUploadManager starts the Environment worker with its scoped signed store.
+func NewScopedEnvironmentUploadManager(ctx context.Context, capacity int, store func(workerID string) RecordStore) (*Manager, error) {
+	return newScopedUploadManager(ctx, EnvironmentUploadJobs, capacity, store)
+}
+
+func newScopedUploadManager(ctx context.Context, prefix string, capacity int, store func(workerID string) RecordStore) (*Manager, error) {
+	if ctx == nil || capacity <= 0 || store == nil {
+		return nil, errors.New("ASYNCJOB-SCOPEDUPLOAD-INPUT lifecycle, capacity and signed store are required")
+	}
+	return newScopedManager(ctx, prefix, capacity, store)
+}
+
+// NewScopedDelegatedOperationManager starts the existing operation handle lifecycle with a signed store.
+func NewScopedDelegatedOperationManager(ctx context.Context, ttl time.Duration, capacity int, store func(string) RecordStore) (*Manager, error) {
+	if ctx == nil || ttl <= 0 || capacity <= 0 || store == nil {
+		return nil, errors.New("ASYNCJOB-SCOPEDOPERATION-INPUT lifecycle, retention, capacity and signed store are required")
+	}
+	return newScopedManagerWithRetention(ctx, DelegatedOperationJobs, ttl, capacity, store)
+}
+
+func newScopedManager(ctx context.Context, prefix string, capacity int, store func(workerID string) RecordStore) (*Manager, error) {
+	return newScopedManagerWithRetention(ctx, prefix, 0, capacity, store)
+}
+
+func newScopedManagerWithRetention(ctx context.Context, prefix string, ttl time.Duration, capacity int, store func(string) RecordStore) (*Manager, error) {
+	manager := newManagerWithExecutionCapacity(ctx, nil, prefix, ttl, capacity)
+	manager.store = store(manager.workerID)
+	if err := manager.maintain(ctx, true); err != nil {
+		return nil, fmt.Errorf("ASYNCJOB-SCOPED-MAINTAIN: %w", err)
+	}
+	go manager.runMaintenance(ctx)
+	return manager, nil
+}
+
+func isScopedDescriptorManager(prefix string) bool {
+	switch prefix {
+	case RegistryDescriptorJobs, DTRDescriptorJobs, EnvironmentDescriptorJobs, SubmodelDescriptorJobs:
+		return true
+	default:
+		return false
+	}
 }
 
 // NewPostgresManagerWithExecutionCapacity creates a shared PostgreSQL-backed
@@ -181,7 +249,12 @@ func NewPostgresManagerWithExecutionCapacity(
 	if maximumConcurrentExecutions <= 0 {
 		return nil, errors.New("ASYNCJOB-NEWPOSTGRES-INVALIDCAPACITY maximum concurrent executions must be greater than zero")
 	}
-	return newPostgresManager(ctx, db, prefix, ttl, maximumConcurrentExecutions)
+	return newPostgresManager(ctx, db, prefix, ttl, maximumConcurrentExecutions, true)
+}
+
+// NewPassivePostgresManager binds a service with closed asynchronous routes without maintaining another deployment's jobs.
+func NewPassivePostgresManager(ctx context.Context, db *sql.DB, prefix string, ttl time.Duration) (*Manager, error) {
+	return newPostgresManager(ctx, db, prefix, ttl, defaultMaximumConcurrentExecutions, false)
 }
 
 func newPostgresManager(
@@ -190,6 +263,7 @@ func newPostgresManager(
 	prefix string,
 	ttl time.Duration,
 	maximumConcurrentExecutions int,
+	maintain bool,
 ) (*Manager, error) {
 	if ctx == nil {
 		return nil, errors.New("ASYNCJOB-NEWPOSTGRES-NILCTX lifecycle context must not be nil")
@@ -198,7 +272,14 @@ func newPostgresManager(
 		return nil, errors.New("ASYNCJOB-NEWPOSTGRES-NILDB database handle must not be nil")
 	}
 
-	manager := newManagerWithExecutionCapacity(ctx, newPostgresStore(db), prefix, ttl, maximumConcurrentExecutions)
+	return newMaintainedPostgresManager(ctx, newPostgresStore(db), prefix, ttl, maximumConcurrentExecutions, maintain)
+}
+
+func newMaintainedPostgresManager(ctx context.Context, store *postgresStore, prefix string, ttl time.Duration, maximumConcurrentExecutions int, maintain bool) (*Manager, error) {
+	manager := newManagerWithExecutionCapacity(ctx, store, prefix, ttl, maximumConcurrentExecutions)
+	if !maintain {
+		return manager, nil
+	}
 	if err := manager.maintain(ctx, true); err != nil {
 		return nil, fmt.Errorf("ASYNCJOB-NEWPOSTGRES-MAINTAIN %w", err)
 	}
@@ -206,13 +287,13 @@ func newPostgresManager(
 	return manager, nil
 }
 
-func newManager(lifecycleContext context.Context, store recordStore, prefix string, ttl time.Duration) *Manager {
+func newManager(lifecycleContext context.Context, store RecordStore, prefix string, ttl time.Duration) *Manager {
 	return newManagerWithExecutionCapacity(lifecycleContext, store, prefix, ttl, defaultMaximumConcurrentExecutions)
 }
 
 func newManagerWithExecutionCapacity(
 	lifecycleContext context.Context,
-	store recordStore,
+	store RecordStore,
 	prefix string,
 	ttl time.Duration,
 	maximumConcurrentExecutions int,

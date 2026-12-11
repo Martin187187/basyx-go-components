@@ -51,6 +51,13 @@ func (s *SubmodelDatabase) CreateSubmodel(ctx context.Context, submodel types.IS
 		return err
 	}
 
+	if s.recorder != nil {
+		return common.NewErrServiceUnavailable("SMREPO-PROTECTEDCREATE-RECORDER recorder CREATE is unqualified")
+	}
+	if s.protectedWriter != nil {
+		return s.createProtectedSubmodel(ctx, submodel)
+	}
+
 	tx, cu, err := common.StartTransaction(s.db)
 	if err != nil {
 		return common.NewInternalServerError("SMREPO-NEWSM-STARTTX " + err.Error())
@@ -278,10 +285,17 @@ func (s *SubmodelDatabase) verifySubmodel(submodel types.ISubmodel, errorPrefix 
 }
 
 func (s *SubmodelDatabase) verifySubmodelWithElements(submodel types.ISubmodel, errorScope string) error {
+	return ValidateSubmodelForWrite(submodel, s.verificationMode, errorScope)
+}
+
+// ValidateSubmodelForWrite applies the repository's idShort and SDK checks to a complete Submodel.
+func ValidateSubmodelForWrite(submodel types.ISubmodel, mode gen.VerificationMode, errorScope string) error {
 	if err := requireSubmodelIDShorts(submodel, errorScope); err != nil {
 		return err
 	}
-	return s.verifySubmodel(submodel, errorScope+"-VERIFY")
+	return verifyWithMode(mode, errorScope+"-VERIFY", true, func(collector func(*verification.VerificationError) bool) {
+		verification.VerifySubmodel(submodel, collector)
+	})
 }
 
 func (s *SubmodelDatabase) verifySubmodelMetadata(submodel types.ISubmodel) error {
@@ -302,8 +316,12 @@ func (s *SubmodelDatabase) verifySubmodelElement(submodelElement types.ISubmodel
 }
 
 func (s *SubmodelDatabase) verifyWithMode(errorPrefix string, discloseDetails bool, verify func(func(*verification.VerificationError) bool)) error {
+	return verifyWithMode(s.verificationMode, errorPrefix, discloseDetails, verify)
+}
+
+func verifyWithMode(mode gen.VerificationMode, errorPrefix string, discloseDetails bool, verify func(func(*verification.VerificationError) bool)) error {
 	return gen.ValidateWithMode(
-		s.verificationMode,
+		mode,
 		errorPrefix,
 		verify,
 		func(message string) error {
@@ -547,6 +565,10 @@ func (s *SubmodelDatabase) PutSubmodelWithResult(ctx context.Context, submodelID
 
 	if err := s.verifySubmodelWithElements(submodel, "SMREPO-PUTSM"); err != nil {
 		return PutSubmodelResult{}, err
+	}
+
+	if s.protectedWriter != nil {
+		return s.putProtectedSubmodel(ctx, submodel)
 	}
 
 	tx, cleanup, err := common.StartTransaction(s.db)
@@ -804,6 +826,9 @@ func mapPutReadbackError(err error, shouldEnforce bool, existingState bool) erro
 
 // DeleteSubmodel deletes a submodel and checks ABAC access on the existing submodel before delete when ABAC is enabled.
 func (s *SubmodelDatabase) DeleteSubmodel(ctx context.Context, submodelID string) (err error) {
+	if s.protectedWriter != nil {
+		return s.deleteProtectedSubmodel(ctx, submodelID)
+	}
 	tx, cleanup, err := common.StartTransaction(s.db)
 	if err != nil {
 		return common.NewInternalServerError("SMREPO-DELSM-STARTTX " + err.Error())

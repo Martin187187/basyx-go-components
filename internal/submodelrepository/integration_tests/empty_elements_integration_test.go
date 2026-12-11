@@ -32,6 +32,8 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/testenv"
 	"time"
 
 	"github.com/google/uuid"
@@ -51,7 +53,7 @@ func TestEmptyElementArraysAreOmitted(t *testing.T) {
 
 	for _, test := range []struct{ name, path string }{
 		{"get submodel", path},
-		{"history", path + "/$history?date=" + url.QueryEscape(time.Now().UTC().Format(time.RFC3339Nano))},
+		{"history", path + "/$history?date=" + url.QueryEscape(testenv.LatestHistoryTime(t, submodelRepositoryIntegrationTestDSN, "submodel_history", id).Format(time.RFC3339Nano))},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.NotContains(t, emptyElementsRequest(t, http.MethodGet, test.path, nil, http.StatusOK), "submodelElements")
@@ -102,7 +104,7 @@ func TestEmptyContainerValuesAreOmitted(t *testing.T) {
 	t.Run("create submodel", func(t *testing.T) { check(t, created) })
 	t.Run("get submodel", func(t *testing.T) { check(t, emptyElementsRequest(t, http.MethodGet, path, nil, http.StatusOK)) })
 	t.Run("history", func(t *testing.T) {
-		check(t, emptyElementsRequest(t, http.MethodGet, path+"/$history?date="+url.QueryEscape(time.Now().UTC().Format(time.RFC3339Nano)), nil, http.StatusOK))
+		check(t, emptyElementsRequest(t, http.MethodGet, path+"/$history?date="+url.QueryEscape(testenv.LatestHistoryTime(t, submodelRepositoryIntegrationTestDSN, "submodel_history", id).Format(time.RFC3339Nano)), nil, http.StatusOK))
 	})
 	t.Run("list submodels", func(t *testing.T) {
 		check(t, emptyElementsResult(t, http.MethodGet, submodelRepositoryBaseURL+"/submodels?idShort="+url.QueryEscape(idShort), nil)[0])

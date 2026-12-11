@@ -98,3 +98,49 @@ func ParseQualifiersJSON(rawPayload []byte) ([]types.IQualifier, error) {
 
 	return values, nil
 }
+
+// ParseReferencesJSONArray parses a JSON array payload into `[]types.IReference`.
+func ParseReferencesJSONArray(rawPayload []byte) ([]types.IReference, error) {
+	if len(rawPayload) == 0 {
+		return nil, nil
+	}
+
+	var payload []map[string]any
+	if err := jsonP.Unmarshal(rawPayload, &payload); err != nil {
+		return nil, NewInternalServerError("SMREPO-NEWSM-GETBYID-PARSESUPPLJSON " + err.Error())
+	}
+
+	refs := make([]types.IReference, 0, len(payload))
+	for _, item := range payload {
+		ref, err := jsonization.ReferenceFromJsonable(item)
+		if err != nil {
+			return nil, NewInternalServerError("SMREPO-NEWSM-GETBYID-PARSESUPPLREF " + err.Error())
+		}
+		refs = append(refs, ref)
+	}
+
+	return refs, nil
+}
+
+// ParseExtensionsJSON parses extension payload into `[]types.IExtension`.
+func ParseExtensionsJSON(rawPayload []byte) ([]types.IExtension, error) {
+	if len(rawPayload) == 0 {
+		return nil, nil
+	}
+
+	var payload []map[string]any
+	if err := jsonP.Unmarshal(rawPayload, &payload); err != nil {
+		return nil, NewInternalServerError("SMREPO-NEWSM-GETBYID-PARSEEXTJSON " + err.Error())
+	}
+
+	values := make([]types.IExtension, 0, len(payload))
+	for _, item := range payload {
+		value, err := jsonization.ExtensionFromJsonable(item)
+		if err != nil {
+			return nil, NewInternalServerError("SMREPO-NEWSM-GETBYID-PARSEEXTVALUE " + err.Error())
+		}
+		values = append(values, value)
+	}
+
+	return values, nil
+}

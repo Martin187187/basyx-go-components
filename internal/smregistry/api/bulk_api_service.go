@@ -46,6 +46,8 @@ const (
 	bulkJobExecutionTimeout  = 15 * time.Minute
 )
 
+type guardedBulkPrepare func(context.Context, string, []model.SubmodelDescriptor, []string, asyncjob.ItemFailure) (func(context.Context) asyncjob.BulkResult, error)
+
 type smBulkDescriptorService interface {
 	ExecuteBulkCreateAtomic(ctx context.Context, descriptors []model.SubmodelDescriptor) asyncjob.BulkResult
 	ExecuteBulkPutAtomic(ctx context.Context, descriptors []model.SubmodelDescriptor) asyncjob.BulkResult
@@ -56,6 +58,7 @@ type smBulkDescriptorService interface {
 type BulkService struct {
 	descriptorService smBulkDescriptorService
 	manager           *asyncjob.Manager
+	prepare           guardedBulkPrepare
 }
 
 // NewBulkService creates a new submodel registry bulk service instance.
@@ -69,25 +72,69 @@ func NewBulkService(descriptorService smBulkDescriptorService, manager *asyncjob
 	}
 }
 
+// NewGuardedBulkService shares public job handling with the legacy controller.
+func NewGuardedBulkService(manager *asyncjob.Manager, prepare guardedBulkPrepare) *BulkService {
+	return &BulkService{manager: manager, prepare: prepare}
+}
+
+func (s *BulkService) jobOwnerKey(ctx context.Context) string {
+	if s.prepare == nil {
+		return auth.OwnerKeyFromContext(ctx)
+	}
+	return auth.ScopedJobOwnerKey(auth.ClaimsFromContext(ctx))
+}
+
 // StartCreate starts a bulk create job.
 func (s *BulkService) StartCreate(ctx context.Context, descriptors []model.SubmodelDescriptor) model.ImplResponse {
-	return s.start(ctx, "submodel-registry.bulk.create", "CreateBulkSubmodelDescriptors", "SMR-BULK-CREATE-COMPLETE", func(executionContext context.Context) asyncjob.BulkResult {
+	const operation = "CreateBulkSubmodelDescriptors"
+	const kind = "submodel-registry.bulk.create"
+	const completion = "SMR-BULK-CREATE-COMPLETE"
+	if s.prepare != nil {
+		failure := validateBulkCreateSubmodelDescriptors(descriptors)
+		return s.startGuarded(ctx, http.MethodPost, operation, kind, completion, descriptors, descriptorIDsFromSubmodelDescriptors(descriptors), failure)
+	}
+	return s.start(ctx, kind, operation, completion, func(executionContext context.Context) asyncjob.BulkResult {
 		return s.descriptorService.ExecuteBulkCreateAtomic(executionContext, descriptors)
 	})
 }
 
 // StartPut starts a bulk upsert job.
 func (s *BulkService) StartPut(ctx context.Context, descriptors []model.SubmodelDescriptor) model.ImplResponse {
-	return s.start(ctx, "submodel-registry.bulk.put", "PutBulkSubmodelDescriptorsById", "SMR-BULK-PUT-COMPLETE", func(executionContext context.Context) asyncjob.BulkResult {
+	const operation = "PutBulkSubmodelDescriptorsById"
+	const kind = "submodel-registry.bulk.put"
+	const completion = "SMR-BULK-PUT-COMPLETE"
+	if s.prepare != nil {
+		return s.startGuarded(ctx, http.MethodPut, operation, kind, completion, descriptors, descriptorIDsFromSubmodelDescriptors(descriptors), asyncjob.ItemFailure{})
+	}
+	return s.start(ctx, kind, operation, completion, func(executionContext context.Context) asyncjob.BulkResult {
 		return s.descriptorService.ExecuteBulkPutAtomic(executionContext, descriptors)
 	})
 }
 
 // StartDelete starts a bulk delete job.
 func (s *BulkService) StartDelete(ctx context.Context, submodelIdentifiers []string) model.ImplResponse {
-	return s.start(ctx, "submodel-registry.bulk.delete", "DeleteBulkSubmodelDescriptorsById", "SMR-BULK-DELETE-COMPLETE", func(executionContext context.Context) asyncjob.BulkResult {
+	const operation = "DeleteBulkSubmodelDescriptorsById"
+	const kind = "submodel-registry.bulk.delete"
+	const completion = "SMR-BULK-DELETE-COMPLETE"
+	if s.prepare != nil {
+		return s.startGuarded(ctx, http.MethodDelete, operation, kind, completion, nil, submodelIdentifiers, asyncjob.ItemFailure{})
+	}
+	return s.start(ctx, kind, operation, completion, func(executionContext context.Context) asyncjob.BulkResult {
 		return s.descriptorService.ExecuteBulkDeleteAtomic(executionContext, submodelIdentifiers)
 	})
+}
+
+func (s *BulkService) startGuarded(ctx context.Context, method, operation, kind, completion string,
+	descriptors []model.SubmodelDescriptor, ids []string, failure asyncjob.ItemFailure) model.ImplResponse {
+	execute, err := s.prepare(ctx, method, descriptors, ids, failure)
+	if common.IsErrDenied(err) {
+		return common.NewErrorResponse(err, http.StatusForbidden, "Middleware", "Rules", "Denied")
+	}
+	if err != nil {
+		slog.ErrorContext(ctx, "Bulk authorization unavailable", "error.code", "SMR-BULK-PREPARE", "error", err)
+		return common.NewErrorResponse(errors.New("SMR-BULK-PREPARE bulk authorization unavailable"), http.StatusServiceUnavailable, componentName, operation, "Prepare")
+	}
+	return s.start(ctx, kind, operation, completion, execute)
 }
 
 func (s *BulkService) start(
@@ -105,7 +152,7 @@ func (s *BulkService) start(
 
 	executionContext, cancelExecution := s.manager.NewExecutionContext(ctx, bulkJobExecutionTimeout)
 	executionDeadline, _ := executionContext.Deadline()
-	handleID, err := s.manager.Start(ctx, auth.OwnerKeyFromContext(ctx), asyncjob.StartOptions{
+	handleID, err := s.manager.Start(ctx, s.jobOwnerKey(ctx), asyncjob.StartOptions{
 		JobKind:           jobKind,
 		ExecutionDeadline: executionDeadline,
 	})
@@ -145,7 +192,7 @@ func (s *BulkService) execute(
 
 // GetStatus returns bulk job execution status by handle id.
 func (s *BulkService) GetStatus(ctx context.Context, handleID string) model.ImplResponse {
-	record, found, err := s.manager.GetForOwner(ctx, handleID, auth.OwnerKeyFromContext(ctx))
+	record, found, err := s.manager.GetForOwner(ctx, handleID, s.jobOwnerKey(ctx))
 	if err != nil {
 		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetBulkAsyncStatus", "ReadHandle")
 	}
@@ -167,7 +214,7 @@ func (s *BulkService) GetStatus(ctx context.Context, handleID string) model.Impl
 
 // GetResult returns a bulk job result by handle id.
 func (s *BulkService) GetResult(ctx context.Context, handleID string) model.ImplResponse {
-	record, found, err := s.manager.GetForOwner(ctx, handleID, auth.OwnerKeyFromContext(ctx))
+	record, found, err := s.manager.GetForOwner(ctx, handleID, s.jobOwnerKey(ctx))
 	if err != nil {
 		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetBulkAsyncResult", "ReadHandle")
 	}
@@ -180,7 +227,7 @@ func (s *BulkService) GetResult(ctx context.Context, handleID string) model.Impl
 		return common.NewErrorResponse(runningErr, http.StatusBadRequest, componentName, "GetBulkAsyncResult", "OperationStillRunning")
 	}
 
-	if err := s.manager.DeleteForOwner(ctx, handleID, auth.OwnerKeyFromContext(ctx)); err != nil {
+	if err := s.manager.DeleteForOwner(ctx, handleID, s.jobOwnerKey(ctx)); err != nil {
 		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetBulkAsyncResult", "DeleteHandle")
 	}
 

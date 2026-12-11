@@ -27,6 +27,7 @@
 package rebac
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -253,4 +254,38 @@ func TestSubmodelWritesFollowReferencingShellsByIdentifier(t *testing.T) {
 	require.NotContains(t, sql, `"submodel"`)
 	require.True(t, writes([]grammar.RightsEnum{grammar.RightsEnumDELETE}))
 	require.False(t, writes([]grammar.RightsEnum{grammar.RightsEnumREAD, grammar.RightsEnumEXECUTE}))
+}
+
+func TestIdentifierPageDelegationRequiresRegisteredReadyHandler(t *testing.T) {
+	runtime := Runtime{Coordinator: NewCoordinator(nil, common.ReBACConfig{Enabled: true}, nil)}
+	shell := auth.ReBACRoute{Method: http.MethodPost, Pattern: "/query/shells"}
+	sm := auth.ReBACRoute{Method: http.MethodPost, Pattern: "/query/submodels"}
+	runtime.RegisterIdentifierPage(shell.Pattern)
+	runtime.SetPointReadAdmission(func(context.Context, string, string) (bool, error) { return false, nil }, true)
+	runtime.RegisterIdentifierPage(sm.Pattern)
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(sm))
+	runtime.Coordinator.MarkReady()
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(sm))
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(shell))
+	runtime.RegisterIdentifierPage(shell.Pattern)
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(shell))
+	shell.Method = http.MethodGet
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(shell))
+	desc := auth.ReBACRoute{Method: http.MethodPost, Pattern: "/query/submodel-descriptors"}
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(desc))
+	runtime.RegisterIdentifierPage(desc.Pattern)
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(desc))
+	shellDesc := auth.ReBACRoute{Method: http.MethodPost, Pattern: auth.ShellDescriptorQueryPattern}
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(shellDesc))
+	runtime.RegisterIdentifierPage(shellDesc.Pattern)
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(shellDesc))
+	unsupported := auth.ReBACRoute{Method: http.MethodPost, Pattern: "/query/discovery"}
+	runtime.RegisterIdentifierPage(unsupported.Pattern)
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(unsupported))
+	list := auth.ReBACRoute{Method: http.MethodGet, Pattern: "/shells/$reference"}
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(list))
+	runtime.RegisterIdentifierPage(list.Pattern)
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(list))
+	list.Method = http.MethodPost
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(list))
 }

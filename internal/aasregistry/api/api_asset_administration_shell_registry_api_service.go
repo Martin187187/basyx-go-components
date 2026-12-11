@@ -87,6 +87,13 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) GetAllAssetAdministratio
 			err, http.StatusBadRequest, componentName, "GetAllAssetAdministrationShellDescriptors", "BadAssetIds",
 		), nil
 	}
+	if s.aasRegistryBackend.UsesProtectedReader() {
+		if assetKind != "" || decodedAssetType != "" || len(specificAssetIDs) > 0 || !createdFrom.IsZero() || !updatedFrom.IsZero() {
+			err := common.NewErrServiceUnavailable("AASREG-LISTDESC-SELECTORS unsupported descriptor page selector")
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "GetAllAssetAdministrationShellDescriptors", "ProtectedSelectors"), nil
+		}
+		return s.protectedDescriptorPage(ctx, limit, internalCursor)
+	}
 	ctx, selectorErr := auth.WithAuthorizedStringSelectors(
 		ctx,
 		auth.SemanticResourceAASDesc,
@@ -132,7 +139,7 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) GetAllAssetAdministratio
 
 // PostAssetAdministrationShellDescriptor - Creates a new Asset Administration Shell Descriptor, i.e. registers an AAS
 func (s *AssetAdministrationShellRegistryAPIAPIService) PostAssetAdministrationShellDescriptor(ctx context.Context, assetAdministrationShellDescriptor model.AssetAdministrationShellDescriptor) (model.ImplResponse, error) {
-	if strings.TrimSpace(assetAdministrationShellDescriptor.Id) != "" {
+	if !s.aasRegistryBackend.UsesProtectedWriter() && strings.TrimSpace(assetAdministrationShellDescriptor.Id) != "" {
 		precheckErr := createprecheck.EnsureVisibleCreate(
 			ctx,
 			func(checkCtx context.Context) (bool, error) {
@@ -173,6 +180,8 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) PostAssetAdministrationS
 			return common.NewErrorResponse(
 				deniedErr, http.StatusForbidden, componentName, "InsertAdministrationShellDescriptor", "DENIED",
 			), nil
+		case common.IsErrServiceUnavailable(err) && s.aasRegistryBackend.UsesProtectedWriter():
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "InsertAdministrationShellDescriptor", "ProtectedPolicy"), nil
 		default:
 			slog.ErrorContext(ctx, "Error in InsertAdministrationShellDescriptor: internal", "error.code", "API-POSTASSETADMINISTRATIONSHELLDESCRIPTOR-EXECUTE", "error", err, "component", componentName)
 			return common.NewErrorResponse(
@@ -203,6 +212,8 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) GetAssetAdministrationSh
 	result, err := s.aasRegistryBackend.GetAssetAdministrationShellDescriptorByID(ctx, decoded)
 	if err != nil {
 		switch {
+		case common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "GetAssetAdministrationShellDescriptorById", "Projection"), nil
 		case common.IsErrBadRequest(err):
 			slog.ErrorContext(ctx, "Error in GetAssetAdministrationShellDescriptorById: bad request", "error.code", "API-GETASSETADMINISTRATIONSHELLDESCRIPTORBYID-VALIDATE", "error", err, "component", componentName, "decoded", decoded)
 			return common.NewErrorResponse(
@@ -247,6 +258,10 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) PutAssetAdministrationSh
 		return common.NewErrorResponse(
 			errors.New("body id is empty or does not match path id"), http.StatusBadRequest, componentName, "PutAssetAdministrationShellDescriptorById", "BadRequest-IdMismatch",
 		), nil
+	}
+
+	if s.aasRegistryBackend.UsesProtectedWriter() {
+		return s.putProtectedShellDescriptor(ctx, assetAdministrationShellDescriptor)
 	}
 
 	shouldEnforceFormula, enforceErr := auth.ShouldEnforceFormula(ctx)
@@ -350,6 +365,10 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) DeleteAssetAdministratio
 
 	if err := s.aasRegistryBackend.DeleteAssetAdministrationShellDescriptorByID(ctx, decoded); err != nil {
 		switch {
+		case s.aasRegistryBackend.UsesProtectedWriter() && common.IsErrDenied(err):
+			return common.NewErrorResponse(err, http.StatusForbidden, componentName, "DeleteAssetAdministrationShellDescriptorById", "Forbidden"), nil
+		case s.aasRegistryBackend.UsesProtectedWriter() && common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "DeleteAssetAdministrationShellDescriptorById", "Unavailable"), nil
 		case common.IsErrNotFound(err):
 			slog.ErrorContext(ctx, "Error in DeleteAssetAdministrationShellDescriptorById: not found", "error.code", "API-DELETEASSETADMINISTRATIONSHELLDESCRIPTORBYID-FIND", "error", err, "component", componentName, "decoded", decoded)
 			return common.NewErrorResponse(
@@ -393,6 +412,9 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) GetAllSubmodelDescriptor
 				err, http.StatusNotFound, componentName, "GetAllSubmodelDescriptorsThroughSuperpath", "NotFound",
 			), nil
 		}
+		if common.IsErrServiceUnavailable(err) {
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "GetAllSubmodelDescriptorsThroughSuperpath", "Unavailable"), nil
+		}
 		if common.IsErrBadRequest(err) {
 			return common.NewErrorResponse(
 				err, http.StatusBadRequest, componentName, "GetAllSubmodelDescriptorsThroughSuperpath", "BadRequest",
@@ -426,7 +448,7 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) PostSubmodelDescriptorTh
 		return *resp, err
 	}
 
-	if strings.TrimSpace(submodelDescriptor.Id) != "" {
+	if !s.aasRegistryBackend.UsesProtectedWriter() && strings.TrimSpace(submodelDescriptor.Id) != "" {
 		precheckErr := createprecheck.EnsureVisibleCreate(
 			ctx,
 			func(checkCtx context.Context) (bool, error) {
@@ -452,6 +474,8 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) PostSubmodelDescriptorTh
 	// Persist submodel descriptor under the AAS
 	if err != nil {
 		switch {
+		case common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "PostSubmodelDescriptorThroughSuperpath", "Unavailable"), nil
 		case common.IsErrNotFound(err):
 			slog.ErrorContext(ctx, "Error in PostSubmodelDescriptorThroughSuperpath: not found", "error.code", "API-POSTSUBMODELDESCRIPTORTHROUGHSUPERPATH-FIND", "error", err, "component", componentName, "decoded_aas", decodedAAS)
 			return common.NewErrorResponse(
@@ -470,7 +494,7 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) PostSubmodelDescriptorTh
 		case common.IsErrConflict(err):
 			slog.ErrorContext(ctx, "Error in PostSubmodelDescriptorThroughSuperpath: conflict", "error.code", "API-POSTSUBMODELDESCRIPTORTHROUGHSUPERPATH-CHECKCONFLICT", "error", err, "component", componentName, "decoded_aas", decodedAAS)
 			return common.NewErrorResponse(
-				err, http.StatusConflict, componentName, "PostSubmodelDescriptorThroughSuperpath", "Conflict",
+				err, http.StatusConflict, componentName, "PostSubmodelDescriptorThroughSuperpath", embeddedCreateConflictStep(s.aasRegistryBackend.UsesProtectedWriter()),
 			), nil
 		default:
 			slog.ErrorContext(ctx, "Error in PostSubmodelDescriptorThroughSuperpath: internal", "error.code", "API-POSTSUBMODELDESCRIPTORTHROUGHSUPERPATH-EXECUTE", "error", err, "component", componentName, "decoded_aas", decodedAAS)
@@ -492,6 +516,13 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) PostSubmodelDescriptorTh
 	return model.Response(http.StatusCreated, jsonable), nil
 }
 
+func embeddedCreateConflictStep(protected bool) string {
+	if protected {
+		return "Conflict-Exists"
+	}
+	return "Conflict"
+}
+
 // GetSubmodelDescriptorByIdThroughSuperpath - Returns a specific Submodel Descriptor
 // nolint:revive // defined by standard
 func (s *AssetAdministrationShellRegistryAPIAPIService) GetSubmodelDescriptorByIdThroughSuperpath(ctx context.Context, aasIdentifier string, submodelIdentifier string) (model.ImplResponse, error) {
@@ -509,6 +540,8 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) GetSubmodelDescriptorByI
 
 	if err != nil {
 		switch {
+		case common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "GetSubmodelDescriptorByIdThroughSuperpath", "Unavailable"), nil
 		case common.IsErrNotFound(err):
 			slog.ErrorContext(ctx, "Error in GetSubmodelDescriptorByIdThroughSuperpath: not found", "error.code", "API-GETSUBMODELDESCRIPTORBYIDTHROUGHSUPERPATH-FIND", "error", err, "component", componentName, "decoded_aas", decodedAAS, "decoded_smd", decodedSMD)
 			return common.NewErrorResponse(
@@ -554,6 +587,10 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) PutSubmodelDescriptorByI
 		return common.NewErrorResponse(
 			errors.New("body id is empty or does not match path id"), http.StatusBadRequest, componentName, "PutSubmodelDescriptorByIdThroughSuperpath", "BadRequest-IdMismatch",
 		), nil
+	}
+
+	if s.aasRegistryBackend.UsesProtectedWriter() {
+		return s.putProtectedEmbeddedDescriptor(ctx, decodedAAS, decodedSMD, submodelDescriptor)
 	}
 
 	shouldEnforceFormula, enforceErr := auth.ShouldEnforceFormula(ctx)
@@ -717,6 +754,9 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) QueryAssetAdministration
 		return common.NewErrorResponse(paginationErr, http.StatusBadRequest, componentName, "QueryAssetAdministrationShellDescriptors", detail), nil
 	}
 
+	if s.aasRegistryBackend.UsesProtectedReader() {
+		return s.protectedShellDescriptorQueryResponse(ctx, limit, internalCursor, query)
+	}
 	queryCtx, queryContextErr := auth.WithAuthorizedQuery(ctx, auth.SemanticResourceAASDesc, query)
 	if queryContextErr != nil {
 		return common.NewErrorResponse(
@@ -752,6 +792,22 @@ func (s *AssetAdministrationShellRegistryAPIAPIService) QueryAssetAdministration
 
 	return pagedResponse(jsonable, nextCursor), nil
 
+}
+
+func (s *AssetAdministrationShellRegistryAPIAPIService) protectedShellDescriptorQueryResponse(ctx context.Context, limit int32, cursor string, query grammar.Query) (model.ImplResponse, error) {
+	const operation = "QueryAssetAdministrationShellDescriptors"
+	if query.SelectsIdentifiers() {
+		ids, next, err := s.aasRegistryBackend.GetProtectedIdentifierPage(ctx, limit, cursor, query)
+		return common.ProtectedIdentifierQueryResponse(componentName, operation, ids, next, err)
+	}
+	result, next, err := s.aasRegistryBackend.ProtectedDescriptorQuery(ctx, limit, cursor, query)
+	if common.IsErrServiceUnavailable(err) {
+		return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "Unavailable"), nil
+	}
+	if err != nil {
+		return queryAssetAdministrationShellDescriptorsErrorResponse(ctx, err, limit, cursor)
+	}
+	return pagedResponse(result, next), nil
 }
 
 func queryAssetAdministrationShellDescriptorsErrorResponse(ctx context.Context, err error, limit int32, internalCursor string) (model.ImplResponse, error) {

@@ -412,27 +412,25 @@ func resetDatabaseForUploadIT(t *testing.T, dsn string) {
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
-	rows, err := db.Query("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+	pg := goqu.Dialect("postgres")
+	query, args, err := pg.From(goqu.S("pg_catalog").Table("pg_tables")).Select("tablename").
+		Where(goqu.C("schemaname").Eq("public"), goqu.C("tablename").NotIn("basyxsystem", "history_guard_config")).Prepared(true).ToSQL()
+	require.NoError(t, err)
+	rows, err := db.QueryContext(t.Context(), query, args...)
 	require.NoError(t, err)
 	defer func() { _ = rows.Close() }()
-
-	tables := make([]string, 0, 64)
+	var tables []any
 	for rows.Next() {
 		var table string
 		require.NoError(t, rows.Scan(&table))
-		tables = append(tables, table)
+		tables = append(tables, goqu.S("public").Table(table))
 	}
 	require.NoError(t, rows.Err())
-
-	for _, table := range tables {
-		truncate := fmt.Sprintf("TRUNCATE TABLE %s RESTART IDENTITY CASCADE", quoteIdentifierUploadIT(table))
-		_, execErr := db.Exec(truncate)
-		require.NoErrorf(t, execErr, "failed to truncate table %s", table)
-	}
-}
-
-func quoteIdentifierUploadIT(identifier string) string {
-	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`
+	require.NotEmpty(t, tables)
+	truncate, args, err := pg.Truncate(tables...).Identity("RESTART").Cascade().ToSQL()
+	require.NoError(t, err)
+	_, err = db.ExecContext(t.Context(), truncate, args...)
+	require.NoError(t, err)
 }
 
 func runMultipartUploadAction(t *testing.T, step testenv.JSONSuiteStep) {

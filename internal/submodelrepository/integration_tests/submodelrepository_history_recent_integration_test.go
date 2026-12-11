@@ -105,9 +105,7 @@ func TestSubmodelRepositoryHistoryTracksSubmodelElementChangesAndRecentDeletes(t
 	require.Equal(t, http.StatusOK, status, "response=%s", string(body))
 	requireSubmodelListContainsID(t, decodeMap(t, body), submodelIDShort, submodelID)
 
-	time.Sleep(30 * time.Millisecond)
-	v1Date := time.Now().UTC()
-	time.Sleep(30 * time.Millisecond)
+	v1Date := testenv.LatestHistoryTime(t, submodelRepositoryIntegrationTestDSN, "submodel_history", submodelID)
 
 	updatedElement := map[string]any{
 		"modelType": "Property",
@@ -125,7 +123,7 @@ func TestSubmodelRepositoryHistoryTracksSubmodelElementChangesAndRecentDeletes(t
 	historical := decodeMap(t, body)
 	require.Equal(t, "v1", getPropertyValueByIDShort(t, historical, "Temperature"))
 
-	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, time.Now().UTC().Format(time.RFC3339Nano)), nil)
+	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, testenv.LatestHistoryTime(t, submodelRepositoryIntegrationTestDSN, "submodel_history", submodelID).Format(time.RFC3339Nano)), nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status, "response=%s", string(body))
 	require.Equal(t, "v2-from-sme", getPropertyValueByIDShort(t, decodeMap(t, body), "Temperature"))
@@ -134,7 +132,7 @@ func TestSubmodelRepositoryHistoryTracksSubmodelElementChangesAndRecentDeletes(t
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNoContent, status, "response=%s", string(body))
 
-	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, time.Now().UTC().Format(time.RFC3339Nano)), nil)
+	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, testenv.LatestHistoryTime(t, submodelRepositoryIntegrationTestDSN, "submodel_history", submodelID).Format(time.RFC3339Nano)), nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status, "response=%s", string(body))
 	require.Equal(t, "v3-from-value-only", getPropertyValueByIDShort(t, decodeMap(t, body), "Temperature"))
@@ -149,7 +147,7 @@ func TestSubmodelRepositoryHistoryTracksSubmodelElementChangesAndRecentDeletes(t
 	require.NoError(t, uploadErr)
 	require.Equal(t, http.StatusNoContent, statusCode)
 
-	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, time.Now().UTC().Format(time.RFC3339Nano)), nil)
+	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, testenv.LatestHistoryTime(t, submodelRepositoryIntegrationTestDSN, "submodel_history", submodelID).Format(time.RFC3339Nano)), nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status, "response=%s", string(body))
 	uploadedFile := getElementByIDShort(t, decodeMap(t, body), "Attachment")
@@ -160,7 +158,7 @@ func TestSubmodelRepositoryHistoryTracksSubmodelElementChangesAndRecentDeletes(t
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status, "response=%s", string(body))
 
-	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, time.Now().UTC().Format(time.RFC3339Nano)), nil)
+	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, testenv.LatestHistoryTime(t, submodelRepositoryIntegrationTestDSN, "submodel_history", submodelID).Format(time.RFC3339Nano)), nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status, "response=%s", string(body))
 	deletedFile := getElementByIDShort(t, decodeMap(t, body), "Attachment")
@@ -190,7 +188,7 @@ func TestSubmodelRepositoryHistoryTracksSubmodelElementChangesAndRecentDeletes(t
 	require.Equal(t, http.StatusNoContent, status, "response=%s", string(body))
 	requireSubmodelHistoryPayloadTypes(t, submodelID, []string{"snapshot", "diff", "diff", "snapshot", "diff", "snapshot"})
 
-	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, time.Now().UTC().Format(time.RFC3339Nano)), nil)
+	status, body, err = requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s", baseURL, encodedSubmodelID, testenv.LatestHistoryTime(t, submodelRepositoryIntegrationTestDSN, "submodel_history", submodelID).Format(time.RFC3339Nano)), nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNotFound, status, "response=%s", string(body))
 

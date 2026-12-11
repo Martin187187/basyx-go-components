@@ -6,6 +6,7 @@ FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4f
 ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
+ARG BASYX_TEST_BUILD_TAGS
 
 RUN apk update && apk add --no-cache git ca-certificates && update-ca-certificates
 
@@ -21,7 +22,7 @@ COPY pkg ./pkg
 
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOARM=${TARGETVARIANT#v} go build -trimpath \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} GOARM=${TARGETVARIANT#v} go build -tags "${BASYX_TEST_BUILD_TAGS}" -trimpath \
     -o dppapiservice ./cmd/dppapiservice
 
 RUN --mount=type=cache,target=/go/pkg/mod \

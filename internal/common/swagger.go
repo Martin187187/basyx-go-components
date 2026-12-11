@@ -1812,7 +1812,7 @@ func AddSwaggerUIFromFS(r *chi.Mux, specFS fs.FS, specFile string, title string,
 		includeVerifyEndpoint = &serverConfig.Server.VerificationEndpointAvailable
 		abacManagementEnabled := shouldIncludeABACManagement(serverConfig)
 		includeABACManagement = &abacManagementEnabled
-		eventFeedEnabled := serverConfig.Eventing.Feed.Enabled
+		eventFeedEnabled := serverConfig.Eventing.Feed.Enabled || serverConfig.Eventing.Feed.RetainedReadEnabled
 		includeEventFeed = &eventFeedEnabled
 	}
 

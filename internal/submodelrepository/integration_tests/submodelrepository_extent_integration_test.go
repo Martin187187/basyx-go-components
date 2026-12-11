@@ -32,6 +32,8 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/testenv"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -200,7 +202,7 @@ func TestSubmodelRepositoryHistoryExtentAndCoreLevel(t *testing.T) {
 	})
 
 	time.Sleep(30 * time.Millisecond)
-	historyDate := url.QueryEscape(time.Now().UTC().Format(time.RFC3339Nano))
+	historyDate := url.QueryEscape(testenv.LatestHistoryTime(t, submodelRepositoryIntegrationTestDSN, "submodel_history", submodelID).Format(time.RFC3339Nano))
 
 	status, responseBody, err := requestJSON(http.MethodGet, fmt.Sprintf("%s/submodels/%s/$history?date=%s&level=deep&extent=withBlobValue", baseURL, submodelIDEncoded, historyDate), nil)
 	require.NoError(t, err)

@@ -117,7 +117,7 @@ func TestDeleteForOwnerDoesNotDeleteForeignHandle(t *testing.T) {
 }
 
 func TestStartDoesNotRunGlobalRecovery(t *testing.T) {
-	store := &recoveryCountingStore{recordStore: newMemoryStore()}
+	store := &recoveryCountingStore{RecordStore: newMemoryStore()}
 	manager := newManager(t.Context(), store, "ASYNC-TEST", time.Minute)
 
 	_, err := manager.Start(t.Context(), "owner-a", StartOptions{JobKind: "test"})
@@ -329,7 +329,7 @@ func TestExecutionContextHasDeadline(t *testing.T) {
 }
 
 type recoveryCountingStore struct {
-	recordStore
+	RecordStore
 	recoveryCalls int
 }
 

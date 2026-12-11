@@ -181,6 +181,11 @@ func SetupSecurityWithExtensions(
 		DenyAsNotFoundPrefixes: abacDeniedAsNotFoundPrefixes(cfg.Server.ContextPath),
 		ReBAC:                  extensions.ReBAC,
 	}
+	if cfg.PolicyEnforcementEnabled {
+		if mounted, ok := provider.(interface{ HasIdentifierAdmission(string) bool }); ok {
+			abacSettings.finiteIdentifierAdmission = mounted.HasIdentifierAdmission
+		}
+	}
 	if binder, ok := extensions.ReBAC.(ABACModelBinder); ok {
 		binder.BindABAC(provider, cfg.General.EnableImplicitCasts)
 	}

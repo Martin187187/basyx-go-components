@@ -32,6 +32,7 @@ import (
 
 	"github.com/doug-martin/goqu/v9"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
 )
 
@@ -42,6 +43,9 @@ import (
 // rows. A failed validation records an audit event and returns Valid=false so
 // callers can show rule errors without activating the draft.
 func (r *Repository) ValidatePolicy(ctx context.Context, versionID int64) (ValidationResult, error) {
+	if r.limitedManagement {
+		return r.validateBoundDraft(ctx, versionID)
+	}
 	actor := actorFromContext(ctx, "ValidatePolicy", managementBasePath)
 	var result ValidationResult
 	err := common.ExecuteInTransaction(r.db, "ABACPOLICY-VALIDATE-BEGINTX", "ABACPOLICY-VALIDATE-COMMIT", func(tx *sql.Tx) error {
@@ -54,27 +58,20 @@ func (r *Repository) ValidatePolicy(ctx context.Context, versionID int64) (Valid
 		}
 		materialized, materializeErr := auth.MaterializeABACPolicy(version.ConfiguredPolicyJSON, r.apiRouter, r.basePath)
 		if materializeErr != nil {
-			result = ValidationResult{Valid: false, Error: materializeErr.Error()}
-			return r.insertPolicyEventTx(ctx, tx, policyEvent{
-				VersionID:                    version.VersionID,
-				PolicyID:                     version.PolicyID,
-				Operation:                    "ValidatePolicyFailed",
-				SourceType:                   version.SourceType,
-				SourceRef:                    version.SourceRef,
-				BeforePolicyHash:             version.ConfiguredPolicyHash,
-				AfterPolicyHash:              version.ConfiguredPolicyHash,
-				BeforeMaterializedPolicyHash: version.MaterializedPolicyHash,
-				AfterMaterializedPolicyHash:  version.MaterializedPolicyHash,
-				Details: map[string]any{
-					"valid": false,
-					"error": materializeErr.Error(),
-				},
-				Actor: actor,
-			})
+			result = ValidationResult{Error: materializeErr.Error()}
+			return r.recordValidationFailure(ctx, tx, version, actor, result.Error)
 		}
 		updated, replaceErr := r.replaceMaterializationTx(ctx, tx, versionID, materialized, actor)
 		if replaceErr != nil {
 			return replaceErr
+		}
+		message, err := r.checkStagedPolicy(ctx, tx, versionID)
+		if err != nil {
+			return err
+		}
+		if message != "" {
+			result = ValidationResult{Error: message}
+			return r.recordValidationFailure(ctx, tx, updated, actor, message)
 		}
 		result = ValidationResult{
 			Valid:                  true,
@@ -89,6 +86,40 @@ func (r *Repository) ValidatePolicy(ctx context.Context, versionID int64) (Valid
 	return result, nil
 }
 
+func (r *Repository) recordValidationFailure(ctx context.Context, tx *sql.Tx, version PolicyVersion, actor auditActor, message string) error {
+	return r.insertPolicyEventTx(ctx, tx, policyEvent{
+		VersionID:                    version.VersionID,
+		PolicyID:                     version.PolicyID,
+		Operation:                    "ValidatePolicyFailed",
+		SourceType:                   version.SourceType,
+		SourceRef:                    version.SourceRef,
+		BeforePolicyHash:             version.ConfiguredPolicyHash,
+		AfterPolicyHash:              version.ConfiguredPolicyHash,
+		BeforeMaterializedPolicyHash: version.MaterializedPolicyHash,
+		AfterMaterializedPolicyHash:  version.MaterializedPolicyHash,
+		Details: map[string]any{
+			"valid": false,
+			"error": message,
+		},
+		Actor: actor,
+	})
+}
+
+func (r *Repository) checkStagedPolicy(ctx context.Context, tx *sql.Tx, versionID int64) (string, error) {
+	if !r.checkRevision {
+		return "", nil
+	}
+	q, args, err := goqu.Dialect("postgres").Select(goqu.Func("basyx_enforcement.check_staged_policy", r.serviceScope, versionID)).Prepared(true).ToSQL()
+	var message sql.NullString
+	if err == nil {
+		err = tx.QueryRowContext(ctx, q, args...).Scan(&message)
+	}
+	if err != nil {
+		return "", common.NewInternalServerError("ABACPOLICY-VALIDATE-DATABASE " + err.Error())
+	}
+	return message.String, nil
+}
+
 // ActivatePolicy atomically promotes one staged policy version to active.
 //
 // The database transaction validates the staged policy, writes required WORM
@@ -97,6 +128,16 @@ func (r *Repository) ValidatePolicy(ctx context.Context, versionID int64) (Valid
 // already materialized active model from that transaction so activation does not
 // depend on a second database read.
 func (r *Repository) ActivatePolicy(ctx context.Context, versionID int64) (*PolicyVersion, error) {
+	if r.limitedManagement {
+		if history.ActiveConfig().EvidenceEnabled {
+			return nil, common.NewErrServiceUnavailable("ABACPOLICY-ADMIN-EVIDENCE policy activation evidence requires a qualified recorder")
+		}
+		version, err := r.changeBoundDraft(ctx, versionID, "activate", readActivatedVersion)
+		if err == nil {
+			r.verifyRevision(ctx)
+		}
+		return version, err
+	}
 	actor := actorFromContext(ctx, "ActivatePolicy", managementBasePath)
 	var activated PolicyVersion
 	var activatedPolicy activePolicy
@@ -118,6 +159,9 @@ func (r *Repository) ActivatePolicy(ctx context.Context, versionID int64) (*Poli
 // Only staged versions can be rejected; active and superseded policy versions
 // stay immutable.
 func (r *Repository) RejectPolicy(ctx context.Context, versionID int64) (*PolicyVersion, error) {
+	if r.limitedManagement {
+		return r.changeBoundDraft(ctx, versionID, "reject", readRejectedVersion)
+	}
 	actor := actorFromContext(ctx, "RejectPolicy", managementBasePath)
 	var rejected PolicyVersion
 	err := common.ExecuteInTransaction(r.db, "ABACPOLICY-REJECT-BEGINTX", "ABACPOLICY-REJECT-COMMIT", func(tx *sql.Tx) error {
@@ -166,6 +210,9 @@ func (r *Repository) RejectPolicy(ctx context.Context, versionID int64) (*Policy
 }
 
 func (r *Repository) activateVersionTx(ctx context.Context, tx *sql.Tx, versionID int64, actor auditActor) (PolicyVersion, activePolicy, error) {
+	if err := r.lockScopePublication(ctx, tx); err != nil {
+		return PolicyVersion{}, activePolicy{}, err
+	}
 	version, err := r.loadPolicyVersion(ctx, tx, versionID)
 	if err != nil {
 		return PolicyVersion{}, activePolicy{}, err
@@ -180,6 +227,13 @@ func (r *Repository) activateVersionTx(ctx context.Context, tx *sql.Tx, versionI
 	version, err = r.replaceMaterializationTx(ctx, tx, versionID, materialized, actor)
 	if err != nil {
 		return PolicyVersion{}, activePolicy{}, err
+	}
+	message, err := r.checkStagedPolicy(ctx, tx, versionID)
+	if err != nil {
+		return PolicyVersion{}, activePolicy{}, err
+	}
+	if message != "" {
+		return PolicyVersion{}, activePolicy{}, common.NewErrBadRequest("ABACPOLICY-ACTIVATE-DATABASE " + message)
 	}
 	rules, err := r.loadPolicyRules(ctx, tx, versionID)
 	if err != nil {
@@ -228,7 +282,7 @@ func (r *Repository) activateVersionTx(ctx context.Context, tx *sql.Tx, versionI
 	if err != nil {
 		return PolicyVersion{}, activePolicy{}, err
 	}
-	return activeVersion, activePolicy{version: activeVersion, rules: rules, model: model}, nil
+	return activeVersion, activePolicy{version: activeVersion, rules: rules, model: model, observed: activatedAt}, nil
 }
 
 func (r *Repository) supersedeActiveTx(ctx context.Context, tx *sql.Tx, activatingVersionID int64, actor auditActor) error {

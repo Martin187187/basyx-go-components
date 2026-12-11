@@ -65,6 +65,26 @@ func TestQueryMatchFiltersNestedFragmentResults(t *testing.T) {
 		}
 	})
 
+	t.Run("IdentifierDisjunctionAndNegation", func(t *testing.T) {
+		first := equalsCondition("$sm#id", nestedMatchSubmodelID)
+		second := equalsCondition("$sm#id", foreignNestedMatchSubmodelID)
+		query := map[string]any{
+			"$select": "id",
+			"$condition": map[string]any{"$and": []any{
+				map[string]any{"$or": []any{first, second}},
+				map[string]any{"$not": first},
+			}},
+		}
+		status, body, err := requestJSON(http.MethodPost, submodelRepositoryBaseURL+"/query/submodels", query)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, status, "response=%s", body)
+		var page struct {
+			Result []string `json:"result"`
+		}
+		require.NoError(t, json.Unmarshal(body, &page))
+		require.Equal(t, []string{foreignNestedMatchSubmodelID}, page.Result)
+	})
+
 	t.Run("FilteringSubmodelIDShortPreservesElementIDShorts", func(t *testing.T) {
 		result := queryNestedMatchSubmodel(t, nestedMatchFilter("$sm#idShort", false, map[string]any{"$boolean": false}))
 

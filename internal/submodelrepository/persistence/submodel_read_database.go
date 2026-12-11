@@ -38,11 +38,12 @@ import (
 	"github.com/doug-martin/goqu/v9"
 	"github.com/doug-martin/goqu/v9/exp"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/conditional"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/descriptors"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
-	"github.com/eclipse-basyx/basyx-go-components/internal/common/pagination"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 	submodelqueries "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/queries"
 	submodelelements "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/submodelElements"
 	persistenceutils "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/utils"
@@ -69,6 +70,9 @@ func IsSubmodelPageElementsError(err error) bool {
 
 // GetSubmodelByID retrieves a submodel by identifier and applies optional ABAC formula filters from ctx.
 func (s *SubmodelDatabase) GetSubmodelByID(ctx context.Context, submodelIdentifier string, level string, metadataOnly bool, includeBlobValue bool) (types.ISubmodel, error) {
+	if s.protectedReader != nil {
+		return s.getProtectedSubmodel(ctx, submodelIdentifier, level, metadataOnly, includeBlobValue)
+	}
 	var submodel types.ISubmodel
 	err := common.ExecuteInReadTransaction(
 		ctx,
@@ -129,6 +133,14 @@ func (s *SubmodelDatabase) GetSubmodelByIDForUpdateInTransaction(
 // GetSubmodels retrieves submodels and applies optional ABAC formula filters from ctx.
 func (s *SubmodelDatabase) GetSubmodels(ctx context.Context, limit int32, cursor string, submodelIdentifier string, semanticID string, createdFrom time.Time, updatedFrom time.Time) ([]types.ISubmodel, string, error) {
 	return s.getSubmodelsWithOptionalFilters(ctx, limit, cursor, submodelIdentifier, "", semanticID, createdFrom, updatedFrom)
+}
+
+// ProjectSubmodelRecentChanges reads the guarded metadata projection for the recent changes endpoint.
+func (s *SubmodelDatabase) ProjectSubmodelRecentChanges(ctx context.Context, limit int32, cursor string, options dbpolicy.SubmodelPageOptions) ([]dbpolicy.SubmodelRecentChange, string, error) {
+	if s.protectedReader == nil {
+		return nil, "", common.NewErrServiceUnavailable("SMREPO-GETSMRECENT-PROJECTION protected reader is unavailable")
+	}
+	return s.protectedReader.ReadSubmodelRecentChanges(ctx, s.db, limit, cursor, options)
 }
 
 // GetSubmodelsByListFilters retrieves submodels using public list filters.
@@ -201,12 +213,30 @@ func (s *SubmodelDatabase) GetSubmodelsWithElementsByListFilters(
 	return result, nextCursor, err
 }
 
+// GetSubmodelReferencePage reads the authorized representation under its exact public collection route.
+func (s *SubmodelDatabase) GetSubmodelReferencePage(ctx context.Context, limit int32, cursor, shortName string, semantic types.IReference) ([]types.IReference, string, error) {
+	if s.protectedReader == nil {
+		return s.GetSubmodelReferences(ctx, limit, cursor, "", "")
+	}
+	ids, next, err := s.protectedReader.ReadSubmodelReferences(ctx, s.db, limit, cursor, shortName, semantic)
+	if err != nil {
+		return nil, "", err
+	}
+	return submodelReferences(ids, next)
+}
+
 // GetSubmodelReferences retrieves references and applies optional ABAC formula filters from ctx.
+//
+// Deprecated: Use GetSubmodelReferencePage for the public repository endpoint. This method retains the legacy string-selector contract.
 func (s *SubmodelDatabase) GetSubmodelReferences(ctx context.Context, limit int32, cursor string, idShort string, semanticID string) ([]types.IReference, string, error) {
 	identifiers, nextCursor, err := s.GetSubmodelIdentifiers(ctx, limit, cursor, idShort, semanticID)
 	if err != nil {
 		return nil, "", err
 	}
+	return submodelReferences(identifiers, nextCursor)
+}
+
+func submodelReferences(identifiers []string, nextCursor string) ([]types.IReference, string, error) {
 	references := make([]types.IReference, 0, len(identifiers))
 	for _, identifier := range identifiers {
 		reference, referenceErr := buildSubmodelModelReference(identifier)
@@ -216,6 +246,14 @@ func (s *SubmodelDatabase) GetSubmodelReferences(ctx context.Context, limit int3
 		references = append(references, reference)
 	}
 	return references, nextCursor, nil
+}
+
+// UsesProtectedReader reports whether database-enforced payload reads are configured.
+func (s *SubmodelDatabase) UsesProtectedReader() bool { return s.protectedReader != nil }
+
+// GetProtectedIdentifierPage reads identifier matches and lookahead from the bound PostgreSQL operation.
+func (s *SubmodelDatabase) GetProtectedIdentifierPage(ctx context.Context, limit int32, cursor string, query grammar.Query) ([]string, string, error) {
+	return s.protectedReader.ReadIdentifiers(ctx, s.db, "/query/submodels", query, limit, cursor)
 }
 
 // GetSubmodelIdentifiers retrieves Submodel identifiers and applies optional ABAC formula filters from ctx.
@@ -235,26 +273,7 @@ func (s *SubmodelDatabase) GetSubmodelIdentifiers(ctx context.Context, limit int
 	if err != nil {
 		return nil, "", common.NewInternalServerError("SMREPO-GETSMIDS-EXECQ " + err.Error())
 	}
-	defer func() { _ = rows.Close() }()
-
-	identifiers := make([]string, 0, pagination.BufferCapacity(int(limit)+1))
-	nextCursor := ""
-	for rows.Next() {
-		var identifier string
-		if err := rows.Scan(&identifier); err != nil {
-			return nil, "", common.NewInternalServerError("SMREPO-GETSMIDS-SCANROW " + err.Error())
-		}
-		if limit > 0 && len(identifiers) == int(limit) {
-			nextCursor = identifier
-			continue
-		}
-		identifiers = append(identifiers, identifier)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, "", common.NewInternalServerError("SMREPO-GETSMIDS-ROWSERR " + err.Error())
-	}
-
-	return identifiers, nextCursor, nil
+	return common.ReadIdentifierPage(rows, limit, "SMREPO-GETSMIDS-SCANROW", "SMREPO-GETSMIDS-ROWSERR")
 }
 
 func visibleSubmodelIdentifierPage(ctx context.Context, idShort, semanticID string, limit int32, cursor string) (*goqu.SelectDataset, error) {
@@ -292,6 +311,9 @@ func (s *SubmodelDatabase) GetSubmodelReference(ctx context.Context, submodelIde
 	if submodelIdentifier == "" {
 		return nil, common.NewErrBadRequest("SMREPO-GETSMREFONE-EMPTYIDENTIFIER submodel identifier is required")
 	}
+	if s.protectedReader != nil {
+		return s.getProtectedSubmodelReference(ctx, submodelIdentifier)
+	}
 
 	var submodels []types.ISubmodel
 	err := common.ExecuteInReadTransaction(ctx, s.readDB(ctx), "SMREPO-GETSMREFONE-STARTTX", "SMREPO-GETSMREFONE-COMMIT", func(tx *sql.Tx) error {
@@ -314,8 +336,35 @@ func (s *SubmodelDatabase) GetSubmodelReference(ctx context.Context, submodelIde
 	return buildSubmodelModelReference(submodels[0].ID())
 }
 
+func (s *SubmodelDatabase) getProtectedSubmodelReference(ctx context.Context, id string) (types.IReference, error) {
+	err := s.protectedReader.ObserveRootReference(ctx, s.db, conditional.Ref(conditional.KindSubmodel, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, common.NewErrNotFound(id)
+	}
+	if common.IsPostgresErrorCode(err, "0A000") {
+		return nil, common.NewErrServiceUnavailable("SMREPO-ROOTREFERENCE-POLICY unqualified Submodel reference policy")
+	}
+	if common.IsErrServiceUnavailable(err) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, common.NewInternalServerError("SMREPO-ROOTREFERENCE-READ " + err.Error())
+	}
+	return buildSubmodelModelReference(id)
+}
+
+// GetSubmodelPathPage applies the public cursor, selectors and depth to the installed path implementation.
+func (s *SubmodelDatabase) GetSubmodelPathPage(ctx context.Context, limit int32, root, path, shortName string, semantic types.IReference, level string) (submodelelements.SubmodelPathPage, error) {
+	if s.protectedReader == nil {
+		return s.GetAllSubmodelPathsPage(ctx, int(limit), root, path, "", "", level)
+	}
+	return s.protectedPathPage(ctx, limit, root, path, shortName, semantic, level)
+}
+
 // GetAllSubmodelPathsPage reads a flattened path page across visible
 // Submodels in one statement and one stable snapshot.
+//
+// Deprecated: Use GetSubmodelPathPage for the public repository endpoint. This method retains the legacy string-selector contract.
 func (s *SubmodelDatabase) GetAllSubmodelPathsPage(
 	ctx context.Context,
 	limit int,
@@ -475,7 +524,8 @@ func (s *SubmodelDatabase) getSubmodelMetadataByIDInTransaction(ctx context.Cont
 		return nil, common.NewErrNotFound(submodelIdentifier)
 	}
 
-	submodel, scanErr := scanSubmodelMetadataRow(rows)
+	var cursor sql.NullString
+	submodel, scanErr := scanSubmodelMetadataRow(rows, &cursor)
 	if scanErr != nil {
 		return nil, scanErr
 	}
@@ -489,10 +539,7 @@ func (s *SubmodelDatabase) getSubmodelMetadataByIDInTransaction(ctx context.Cont
 // Snapshots cannot be filtered by ABAC formulas or fragment filters, so the
 // version is hidden from callers whose access those filters restrict.
 func (s *SubmodelDatabase) GetSubmodelByIDAndDate(ctx context.Context, submodelIdentifier string, at time.Time) (types.ISubmodel, error) {
-	if auth.HistoricalReadRequiresBackendFilter(ctx) {
-		return nil, common.NewErrNotFound("SMREPO-HISTORY-FILTERED Submodel version is not visible with the active ABAC filter")
-	}
-	snapshot, err := history.SnapshotByDate(ctx, s.readDB(ctx), history.TableSubmodel, submodelIdentifier, at)
+	snapshot, err := s.readSubmodelHistory(ctx, submodelIdentifier, at)
 	if err != nil {
 		return nil, err
 	}
@@ -501,6 +548,16 @@ func (s *SubmodelDatabase) GetSubmodelByIDAndDate(ctx context.Context, submodelI
 		return nil, common.NewInternalServerError("SMREPO-HISTORY-FROMJSON " + err.Error())
 	}
 	return submodel, nil
+}
+
+func (s *SubmodelDatabase) readSubmodelHistory(ctx context.Context, id string, at time.Time) (map[string]any, error) {
+	if s.protectedReader != nil {
+		return s.protectedReader.ReadSubmodelHistory(ctx, s.db, id, at)
+	}
+	if auth.HistoricalReadRequiresBackendFilter(ctx) {
+		return nil, common.NewErrNotFound("SMREPO-HISTORY-FILTERED Submodel version is not visible with the active ABAC filter")
+	}
+	return history.SnapshotByDate(ctx, s.readDB(ctx), history.TableSubmodel, id, at)
 }
 
 // QuerySubmodels applies query conditions to the context and reuses the regular submodel listing logic.
@@ -825,43 +882,71 @@ func buildSubmodelModelReference(submodelIdentifier string) (types.IReference, e
 	return reference, nil
 }
 
-func scanSubmodelMetadataRow(rows *sql.Rows) (types.ISubmodel, error) {
-	var identifier, idShort, category, descriptionJSON, displayNameJSON, administrationJSON, edsJSON, supplementalSemanticIDsJSON, extensionsJSON, qualifiersJSON, semanticIDJSON, sortIdentifier sql.NullString
-	var kind sql.NullInt64
+// A SQL NULL and an omitted optional JSON field both have an empty payload.
+// A JSONB null read as a database value still goes through the legacy decoder.
+type metadataPayload []byte
 
-	if err := rows.Scan(&identifier, &idShort, &category, &kind, &descriptionJSON, &displayNameJSON, &administrationJSON, &edsJSON, &supplementalSemanticIDsJSON, &extensionsJSON, &qualifiersJSON, &semanticIDJSON, &sortIdentifier); err != nil {
+func (p *metadataPayload) UnmarshalJSON(raw []byte) error {
+	if string(raw) == "null" {
+		*p = nil
+		return nil
+	}
+	*p = append((*p)[:0], raw...)
+	return nil
+}
+
+type submodelMetadataRow struct {
+	Identifier     *string              `json:"identifier"`
+	IDShort        *string              `json:"id_short"`
+	Category       *string              `json:"category"`
+	Kind           *types.ModellingKind `json:"kind"`
+	Description    metadataPayload      `json:"description"`
+	DisplayName    metadataPayload      `json:"display_name"`
+	Administration metadataPayload      `json:"administration"`
+	Specifications metadataPayload      `json:"embedded_specifications"`
+	Supplemental   metadataPayload      `json:"supplemental_semantic_ids"`
+	Extensions     metadataPayload      `json:"extensions"`
+	Qualifiers     metadataPayload      `json:"qualifiers"`
+	SemanticID     metadataPayload      `json:"semantic_id"`
+	Continuation   string               `json:"continuation"`
+}
+
+func scanSubmodelMetadataRow(rows *sql.Rows, finalColumn sql.Scanner) (types.ISubmodel, error) {
+	var row submodelMetadataRow
+	if err := rows.Scan(&row.Identifier, &row.IDShort, &row.Category, &row.Kind, (*[]byte)(&row.Description), (*[]byte)(&row.DisplayName),
+		(*[]byte)(&row.Administration), (*[]byte)(&row.Specifications), (*[]byte)(&row.Supplemental), (*[]byte)(&row.Extensions), (*[]byte)(&row.Qualifiers),
+		(*[]byte)(&row.SemanticID), finalColumn); err != nil {
 		return nil, common.NewInternalServerError("SMREPO-GETSMBYIDTX-SCAN " + err.Error())
 	}
+	return row.model()
+}
 
-	var submodel types.ISubmodel
-	submodel = types.NewSubmodel(identifier.String)
-	if idShort.Valid {
-		idShortValue := idShort.String
-		submodel.SetIDShort(&idShortValue)
-	}
-	if category.Valid {
-		categoryValue := category.String
-		submodel.SetCategory(&categoryValue)
-	}
-	if kind.Valid {
-		modellingKind := types.ModellingKind(kind.Int64)
-		submodel.SetKind(&modellingKind)
-	}
+func nullableMetadataPayload(raw metadataPayload) sql.NullString {
+	return sql.NullString{String: string(raw), Valid: len(raw) > 0}
+}
 
-	var err error
-	submodel, err = jsonPayloadToInstance(descriptionJSON, displayNameJSON, administrationJSON, edsJSON, supplementalSemanticIDsJSON, extensionsJSON, qualifiersJSON, submodel)
+func (row *submodelMetadataRow) model() (types.ISubmodel, error) {
+	identifier := ""
+	if row.Identifier != nil {
+		identifier = *row.Identifier
+	}
+	var sm types.ISubmodel = types.NewSubmodel(identifier)
+	sm.SetIDShort(row.IDShort)
+	sm.SetCategory(row.Category)
+	sm.SetKind(row.Kind)
+	sm, err := jsonPayloadToInstance(nullableMetadataPayload(row.Description), nullableMetadataPayload(row.DisplayName), nullableMetadataPayload(row.Administration),
+		nullableMetadataPayload(row.Specifications), nullableMetadataPayload(row.Supplemental), nullableMetadataPayload(row.Extensions), nullableMetadataPayload(row.Qualifiers), sm)
 	if err != nil {
 		return nil, err
 	}
-
-	if semanticIDJSON.Valid {
-		semanticID, parseSemanticErr := common.ParseReferenceJSON([]byte(semanticIDJSON.String))
-		if parseSemanticErr != nil {
-			return nil, parseSemanticErr
+	if len(row.SemanticID) > 0 {
+		ref, parseErr := common.ParseReferenceJSON(row.SemanticID)
+		if parseErr != nil {
+			return nil, parseErr
 		}
-		if semanticID != nil {
-			submodel.SetSemanticID(semanticID)
+		if ref != nil {
+			sm.SetSemanticID(ref)
 		}
 	}
-	return submodel, nil
+	return sm, nil
 }

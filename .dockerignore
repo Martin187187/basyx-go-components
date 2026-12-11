@@ -30,6 +30,15 @@
 **/.DS_Store
 **/node_modules/
 **/npm-debug.log
-# Local caches
-.gocache/
+
+# Local development caches and worktrees
 .cache/
+.codex-gocache/
+.gocache/
+.golangci-lint-cache/
+.gopath/
+.gotmp/
+.gotelemetry/
+.appdata/
+.localappdata/
+.worktrees/

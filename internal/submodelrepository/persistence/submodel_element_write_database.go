@@ -147,6 +147,15 @@ func (s *SubmodelDatabase) GetSubmodelElement(ctx context.Context, submodelID st
 	if submodelID == "" || idShortOrPath == "" || (level != "" && level != "core" && level != "deep") {
 		return submodelelements.GetSubmodelElementByIDShortOrPath(ctx, nil, submodelID, idShortOrPath, includeBlobValue, level)
 	}
+	if s.protectedReader != nil {
+		var element types.ISubmodelElement
+		err := s.protectedReader.ReadElement(ctx, s.db, submodelID, idShortOrPath, level, func(tx *sql.Tx) error {
+			var err error
+			element, err = submodelelements.ReadProtectedElement(ctx, tx, submodelID, idShortOrPath, level)
+			return err
+		})
+		return element, err
+	}
 	var result types.ISubmodelElement
 	err := common.ExecuteInReadTransaction(ctx, s.readDB(ctx), "SMREPO-GETSME-STARTTX", "SMREPO-GETSME-COMMIT", func(tx *sql.Tx) error {
 		var txErr error
@@ -159,6 +168,9 @@ func (s *SubmodelDatabase) GetSubmodelElement(ctx context.Context, submodelID st
 // GetSubmodelElementWithoutChildren retrieves only the submodel element at path,
 // without its child elements, and applies optional ABAC formula filters from ctx.
 func (s *SubmodelDatabase) GetSubmodelElementWithoutChildren(ctx context.Context, submodelID string, idShortOrPath string) (types.ISubmodelElement, error) {
+	if s.protectedReader != nil {
+		return s.GetSubmodelElement(ctx, submodelID, idShortOrPath, false, "")
+	}
 	var result types.ISubmodelElement
 	err := common.ExecuteInReadTransaction(ctx, s.readDB(ctx), "SMREPO-GETSMENOCHILDREN-STARTTX", "SMREPO-GETSMENOCHILDREN-COMMIT", func(tx *sql.Tx) error {
 		var txErr error
@@ -168,10 +180,29 @@ func (s *SubmodelDatabase) GetSubmodelElementWithoutChildren(ctx context.Context
 	return result, err
 }
 
+// ReadProtectedMetadataAtPath returns authorized metadata through the fixed database read.
+func (s *SubmodelDatabase) ReadProtectedMetadataAtPath(ctx context.Context, id, path string) (map[string]any, error) {
+	var metadata map[string]any
+	err := s.protectedReader.ReadElement(ctx, s.db, id, path, "deep", func(tx *sql.Tx) error {
+		var err error
+		metadata, err = submodelelements.ReadProtectedElementMetadata(ctx, tx, id, path)
+		return err
+	})
+	return metadata, err
+}
+
 // GetSubmodelElementReference builds the model reference of the submodel element at path
 // and applies optional ABAC formula filters from ctx.
 func (s *SubmodelDatabase) GetSubmodelElementReference(ctx context.Context, submodelID string, idShortPath string) (types.IReference, error) {
 	var result types.IReference
+	if s.protectedReader != nil {
+		err := s.protectedReader.ReadElement(ctx, s.db, submodelID, idShortPath, "deep", func(tx *sql.Tx) error {
+			var err error
+			result, err = submodelelements.ReadProtectedReference(ctx, tx, submodelID, idShortPath)
+			return err
+		})
+		return result, err
+	}
 	err := common.ExecuteInReadTransaction(ctx, s.readDB(ctx), "SMREPO-GETSMEREF-STARTTX", "SMREPO-GETSMEREF-COMMIT", func(tx *sql.Tx) error {
 		var txErr error
 		result, txErr = submodelelements.GetSubmodelElementReferenceByPathTx(ctx, tx, submodelID, idShortPath)
@@ -180,9 +211,27 @@ func (s *SubmodelDatabase) GetSubmodelElementReference(ctx context.Context, subm
 	return result, err
 }
 
-// GetSubmodelElementsWithoutChildren retrieves a page of top-level submodel
+func readProtectedTopPage[T any](ctx context.Context, s *SubmodelDatabase, id, suffix string, limit *int, cursor string, selectPage func(context.Context, *sql.Tx, string) ([]T, string, error)) ([]T, string, error) {
+	pageLimit := int(common.DefaultPageLimit(ctx))
+	if limit != nil {
+		pageLimit = *limit
+	}
+	var result []T
+	var next string
+	err := s.protectedReader.ReadTopElementPage(ctx, s.db, id, suffix, cursor, pageLimit, func(tx *sql.Tx) error {
+		var readErr error
+		result, next, readErr = selectPage(ctx, tx, id)
+		return readErr
+	})
+	return result, next, err
+}
+
+// GetSubmodelElementsMetadataPage returns the metadata of the selected top-level
 // elements without their child elements and applies optional ABAC formula filters from ctx.
-func (s *SubmodelDatabase) GetSubmodelElementsWithoutChildren(ctx context.Context, submodelID string, limit *int, cursor string) ([]types.ISubmodelElement, string, error) {
+func (s *SubmodelDatabase) GetSubmodelElementsMetadataPage(ctx context.Context, submodelID string, limit *int, cursor string) ([]map[string]any, string, error) {
+	if s.protectedReader != nil {
+		return readProtectedTopPage(ctx, s, submodelID, "/submodel-elements/$metadata", limit, cursor, submodelelements.ReadProtectedElementMetadataPage)
+	}
 	var result []types.ISubmodelElement
 	var nextCursor string
 	err := common.ExecuteInReadTransaction(ctx, s.readDB(ctx), "SMREPO-GETSMESNOCHILDREN-STARTTX", "SMREPO-GETSMESNOCHILDREN-COMMIT", func(tx *sql.Tx) error {
@@ -190,13 +239,27 @@ func (s *SubmodelDatabase) GetSubmodelElementsWithoutChildren(ctx context.Contex
 		result, nextCursor, txErr = submodelelements.GetSubmodelElementsWithoutChildrenBySubmodelIDTx(ctx, tx, submodelID, limit, cursor, false)
 		return txErr
 	})
-	return result, nextCursor, err
+	if err != nil {
+		return nil, "", err
+	}
+	metadata := make([]map[string]any, 0, len(result))
+	for _, element := range result {
+		item, err := common.SubmodelElementMetadata(element)
+		if err != nil {
+			return nil, "", err
+		}
+		metadata = append(metadata, item)
+	}
+	return metadata, nextCursor, nil
 }
 
 // GetSubmodelElements retrieves submodel elements and applies optional ABAC formula filters from ctx.
 func (s *SubmodelDatabase) GetSubmodelElements(ctx context.Context, submodelID string, limit *int, cursor string, includeBlobValue bool, level string) ([]types.ISubmodelElement, string, error) {
 	if submodelID == "" || (limit != nil && *limit < -1) {
 		return submodelelements.GetSubmodelElementsBySubmodelID(ctx, nil, submodelID, limit, cursor, includeBlobValue, level)
+	}
+	if s.protectedReader != nil {
+		return s.readProtectedFullElementPage(ctx, submodelID, limit, cursor, includeBlobValue, level)
 	}
 	var result []types.ISubmodelElement
 	var nextCursor string
@@ -208,10 +271,29 @@ func (s *SubmodelDatabase) GetSubmodelElements(ctx context.Context, submodelID s
 	return result, nextCursor, err
 }
 
+func (s *SubmodelDatabase) readProtectedFullElementPage(ctx context.Context, id string, limit *int, cursor string, includeBlob bool, level string) ([]types.ISubmodelElement, string, error) {
+	pageLimit := int(common.DefaultPageLimit(ctx))
+	if limit != nil {
+		pageLimit = *limit
+	}
+	var result []types.ISubmodelElement
+	var next string
+	err := s.protectedReader.ReadTopElementFullPage(ctx, s.db, id, level, cursor, pageLimit, includeBlob, func(tx *sql.Tx) error {
+		var readErr error
+		result, next, readErr = submodelelements.ReadProtectedFullElementPage(ctx, tx, id)
+		return readErr
+	})
+	return result, next, err
+}
+
 // GetSubmodelElementPaths retrieves submodel element paths directly from persisted idshort_path values.
 func (s *SubmodelDatabase) GetSubmodelElementPaths(ctx context.Context, submodelID string, level string) ([]string, error) {
 	if submodelID == "" || (level != "" && level != "core" && level != "deep") {
 		return submodelelements.GetSubmodelElementPathsBySubmodelID(ctx, nil, submodelID, level)
+	}
+	if s.protectedReader != nil {
+		result, _, err := s.protectedAddressedPaths(ctx, submodelID, level, "", nil)
+		return result, err
 	}
 	var result []string
 	err := common.ExecuteInReadTransaction(ctx, s.readDB(ctx), "SMREPO-GETSMEPATHS-STARTTX", "SMREPO-GETSMEPATHS-COMMIT", func(tx *sql.Tx) error {
@@ -226,6 +308,16 @@ func (s *SubmodelDatabase) GetSubmodelElementPaths(ctx context.Context, submodel
 func (s *SubmodelDatabase) GetSubmodelElementPathPage(ctx context.Context, submodelID string, limit *int, cursor string, level string) ([]string, string, error) {
 	if submodelID == "" || (level != "" && level != "core" && level != "deep") || (limit != nil && *limit < 0) {
 		return submodelelements.GetSubmodelElementPathsPageBySubmodelID(ctx, nil, submodelID, limit, cursor, level)
+	}
+	if s.protectedReader != nil {
+		pageLimit := 100
+		if limit != nil {
+			pageLimit = *limit
+		}
+		if pageLimit == 0 {
+			return []string{}, "", nil
+		}
+		return s.protectedAddressedPaths(ctx, submodelID, level, cursor, &pageLimit)
 	}
 	var result []string
 	var nextCursor string
@@ -243,6 +335,14 @@ func (s *SubmodelDatabase) GetSubmodelElementPathsByPath(ctx context.Context, su
 		return submodelelements.GetSubmodelElementPathsByPath(ctx, nil, submodelID, idShortPath, level)
 	}
 	var result []string
+	if s.protectedReader != nil {
+		err := s.protectedReader.ReadElement(ctx, s.db, submodelID, idShortPath, level, func(tx *sql.Tx) error {
+			var err error
+			result, err = submodelelements.ReadProtectedPaths(ctx, tx, submodelID, idShortPath, level)
+			return err
+		})
+		return result, err
+	}
 	err := common.ExecuteInReadTransaction(ctx, s.readDB(ctx), "SMREPO-GETSMEPATHSBYPATH-STARTTX", "SMREPO-GETSMEPATHSBYPATH-COMMIT", func(tx *sql.Tx) error {
 		var txErr error
 		result, txErr = submodelelements.GetSubmodelElementPathsByPath(ctx, tx, submodelID, idShortPath, level)
@@ -255,6 +355,9 @@ func (s *SubmodelDatabase) GetSubmodelElementPathsByPath(ctx context.Context, su
 func (s *SubmodelDatabase) GetSubmodelElementReferences(ctx context.Context, submodelID string, limit *int, cursor string) ([]types.IReference, string, error) {
 	if submodelID == "" || (limit != nil && *limit < -1) {
 		return submodelelements.GetSubmodelElementReferencesBySubmodelID(ctx, nil, submodelID, limit, cursor)
+	}
+	if s.protectedReader != nil {
+		return readProtectedTopPage(ctx, s, submodelID, "/submodel-elements/$reference", limit, cursor, submodelelements.ReadProtectedElementReferencePage)
 	}
 	var result []types.IReference
 	var nextCursor string
@@ -269,6 +372,10 @@ func (s *SubmodelDatabase) GetSubmodelElementReferences(ctx context.Context, sub
 // AddSubmodelElement adds a top-level submodel element and performs an ABAC re-check before commit when ABAC is enabled.
 func (s *SubmodelDatabase) AddSubmodelElement(ctx context.Context, submodelID string, submodelElement types.ISubmodelElement) (err error) {
 	if err = requireSubmodelElementIDShorts(submodelElement, false, "SMREPO-ADDSME"); err != nil {
+		return err
+	}
+	if s.protectedWriter != nil || s.strictControl {
+		_, err = s.addProtectedSubmodelElement(ctx, submodelID, "", submodelElement)
 		return err
 	}
 	tx, cleanup, err := common.StartTransactionContext(ctx, s.db)
@@ -324,7 +431,7 @@ func (s *SubmodelDatabase) addSubmodelElementWithPathInTransaction(ctx context.C
 	}
 	isFromList, acceptsChildren := insertParentChildPlacement(parent.modelType)
 	if !acceptsChildren {
-		return "", common.NewErrBadRequest("SMREPO-ADDSMEBYPATH-BADPARENT Parent element does not support child elements")
+		return "", newSubmodelElementParentTypeError()
 	}
 	if err = requireOwnIDShort(submodelElement, isFromList, "SMREPO-ADDSMEBYPATH"); err != nil {
 		return "", err
@@ -448,6 +555,10 @@ func submodelElementParentNotFoundError(ctx context.Context, tx *sql.Tx, submode
 	return newSubmodelElementParentNotFoundError(parentPath)
 }
 
+func newSubmodelElementParentTypeError() error {
+	return common.NewErrBadRequest("SMREPO-ADDSMEBYPATH-BADPARENT Parent element does not support child elements")
+}
+
 func newSubmodelElementParentNotFoundError(parentPath string) error {
 	return common.NewErrNotFound("SMREPO-ADDSMEBYPATH-PARENTNOTFOUND Submodel element with path '" + parentPath + "' not found")
 }
@@ -455,6 +566,9 @@ func newSubmodelElementParentNotFoundError(parentPath string) error {
 // AddSubmodelElementWithPath adds a submodel element under an existing container path
 // while preserving ABAC visibility checks from ctx and returns its committed path.
 func (s *SubmodelDatabase) AddSubmodelElementWithPath(ctx context.Context, submodelID string, parentPath string, submodelElement types.ISubmodelElement) (insertedPath string, err error) {
+	if s.protectedWriter != nil || s.strictControl {
+		return s.addProtectedSubmodelElement(ctx, submodelID, parentPath, submodelElement)
+	}
 	if err := requireChildSubmodelElementIDShorts(submodelElement, "SMREPO-ADDSMEBYPATH"); err != nil {
 		return "", err
 	}
@@ -974,6 +1088,12 @@ func (s *SubmodelDatabase) ensureUpdatedSubmodelElementIsVisible(ctx context.Con
 // UpdateSubmodelElementValueOnly updates a submodel element using value-only representation
 // while preserving ABAC visibility checks from ctx.
 func (s *SubmodelDatabase) UpdateSubmodelElementValueOnly(ctx context.Context, submodelID string, idShortOrPath string, valueOnly json.RawMessage) (err error) {
+	if s.recorder != nil {
+		return s.recorder.Patch(ctx, submodelID, idShortOrPath, valueOnly)
+	}
+	if s.protectedWriter != nil {
+		return s.patchProtectedProperty(ctx, submodelID, idShortOrPath, valueOnly)
+	}
 	tx, cleanup, err := common.StartTransaction(s.db)
 	if err != nil {
 		return err
@@ -1021,6 +1141,9 @@ func (s *SubmodelDatabase) UpdateSubmodelElementValueOnly(ctx context.Context, s
 // UpdateSubmodelValueOnly updates all included top-level submodel elements using value-only representation
 // while preserving ABAC visibility checks from ctx.
 func (s *SubmodelDatabase) UpdateSubmodelValueOnly(ctx context.Context, submodelID string, valueOnly map[string]json.RawMessage) (err error) {
+	if s.protectedWriter != nil {
+		return s.patchProtectedSubmodelValues(ctx, submodelID, valueOnly)
+	}
 	tx, cleanup, err := common.StartTransaction(s.db)
 	if err != nil {
 		return err

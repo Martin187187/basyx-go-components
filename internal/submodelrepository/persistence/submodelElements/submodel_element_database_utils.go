@@ -331,7 +331,7 @@ func resolveNodeHierarchyIDs(nodes []*flattenedInsertNode, node *flattenedInsert
 	return parentID, rootID, nil
 }
 
-func insertPayloadAndSemanticReferences(batch *common.PostgreSQLBatch, dialect goqu.DialectWrapper, nodes []*flattenedInsertNode, jsonLib jsoniter.API) error {
+func insertPayloadAndSemanticReferences(batch *common.PostgreSQLBatch, dialect goqu.DialectWrapper, nodes []*flattenedInsertNode, jsonLib jsoniter.API, owner int) error {
 	payloadRows := make([]goqu.Record, 0, len(nodes))
 	for _, node := range nodes {
 		payloadRecord, hasPayload, payloadBuildErr := buildSubmodelElementPayloadRecord(int64(node.dbID), node.element, jsonLib)
@@ -357,7 +357,7 @@ func insertPayloadAndSemanticReferences(batch *common.PostgreSQLBatch, dialect g
 		}
 	}
 
-	if err := insertSemanticReferencesBulk(batch, dialect, nodes); err != nil {
+	if err := insertSemanticReferencesBulk(batch, dialect, nodes, owner); err != nil {
 		return err
 	}
 	return appendSupplementalSemanticReferences(batch, nodes)
@@ -377,7 +377,7 @@ func appendSupplementalSemanticReferences(batch *common.PostgreSQLBatch, nodes [
 	return nil
 }
 
-func insertSemanticReferencesBulk(batch *common.PostgreSQLBatch, dialect goqu.DialectWrapper, nodes []*flattenedInsertNode) error {
+func insertSemanticReferencesBulk(batch *common.PostgreSQLBatch, dialect goqu.DialectWrapper, nodes []*flattenedInsertNode, owner int) error {
 	referenceRows := make([]goqu.Record, 0, len(nodes))
 	payloadRows := make([]goqu.Record, 0, len(nodes))
 	keyRows := make([]goqu.Record, 0)
@@ -446,17 +446,43 @@ func insertSemanticReferencesBulk(batch *common.PostgreSQLBatch, dialect goqu.Di
 		return nil
 	}
 
+	cols := withValueOwner(keyRows, []string{"reference_id", "position", "type", "value"}, owner)
 	return appendRecordInsertChunked(
 		batch,
 		dialect,
 		"submodel_element_semantic_id_reference_key",
-		[]string{"reference_id", "position", "type", "value"},
+		cols,
 		keyRows,
 		"SMREPO-INSSME-INSSEMREF-KEY",
 	)
 }
 
-func insertTypeSpecificRows(tx *sql.Tx, batch *common.PostgreSQLBatch, dialect goqu.DialectWrapper, nodes []*flattenedInsertNode) error {
+func batchValueOwner(ctx *context.Context, submodelID int) int {
+	if ctx != nil {
+		if cfg, ok := common.ConfigFromContext(*ctx); ok && cfg.PolicyEnforcementEnabled {
+			return submodelID
+		}
+	}
+	return 0
+}
+
+func setValueOwners(rows []goqu.Record, owner int) {
+	if owner > 0 {
+		for _, row := range rows {
+			row["policy_submodel_id"] = owner
+		}
+	}
+}
+
+func withValueOwner(rows []goqu.Record, cols []string, owner int) []string {
+	if owner == 0 {
+		return cols
+	}
+	setValueOwners(rows, owner)
+	return append(cols, "policy_submodel_id")
+}
+
+func insertTypeSpecificRows(tx *sql.Tx, batch *common.PostgreSQLBatch, dialect goqu.DialectWrapper, nodes []*flattenedInsertNode, owner int) error {
 	typeSpecificRows := make(map[string][]goqu.Record)
 
 	for _, node := range nodes {
@@ -470,8 +496,8 @@ func insertTypeSpecificRows(tx *sql.Tx, batch *common.PostgreSQLBatch, dialect g
 	}
 
 	for tableName, rows := range typeSpecificRows {
-		if len(rows) == 0 {
-			continue
+		if tableName == "property_element" {
+			setValueOwners(rows, owner)
 		}
 		if err := appendRecordInsertChunked(batch, dialect, tableName, nil, rows, "SMREPO-INSSME-INSTYPE"); err != nil {
 			return err
@@ -481,7 +507,7 @@ func insertTypeSpecificRows(tx *sql.Tx, batch *common.PostgreSQLBatch, dialect g
 	return nil
 }
 
-func insertMultiLanguagePropertyValues(batch *common.PostgreSQLBatch, dialect goqu.DialectWrapper, nodes []*flattenedInsertNode) error {
+func insertMultiLanguagePropertyValues(batch *common.PostgreSQLBatch, dialect goqu.DialectWrapper, nodes []*flattenedInsertNode, owner int) error {
 	mlpRows := make([]goqu.Record, 0)
 	for _, node := range nodes {
 		if node.element.ModelType() != types.ModelTypeMultiLanguageProperty {
@@ -506,11 +532,12 @@ func insertMultiLanguagePropertyValues(batch *common.PostgreSQLBatch, dialect go
 		return nil
 	}
 
+	cols := withValueOwner(mlpRows, []string{"submodel_element_id", "language", "text"}, owner)
 	return appendRecordInsertChunked(
 		batch,
 		dialect,
 		"multilanguage_property_value",
-		[]string{"submodel_element_id", "language", "text"},
+		cols,
 		mlpRows,
 		"SMREPO-INSSME-INSMLPVAL",
 	)

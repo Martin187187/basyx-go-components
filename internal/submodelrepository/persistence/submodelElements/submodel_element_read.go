@@ -2093,6 +2093,34 @@ func buildSubmodelElementForestFromRows(ctx context.Context, db DBQueryer, parse
 	return result, nil
 }
 
+func buildLoadedSubmodelElementNode(item loadedSMERow, errorCodePrefix string) (*loadedSMENode, bool, error) {
+	if !item.row.DbID.Valid {
+		return nil, false, common.NewInternalServerError(errorCodePrefix + "-NODBID Missing database id for submodel element")
+	}
+	element, _, err := builders.BuildSubmodelElement(item.row)
+	if err != nil {
+		return nil, false, common.NewInternalServerError(errorCodePrefix + "-BUILDELEM " + err.Error())
+	}
+	semanticID, err := common.ParseReferenceJSON(item.semanticPayload)
+	if err != nil {
+		return nil, false, err
+	}
+	if semanticID != nil {
+		element.SetSemanticID(semanticID)
+	}
+	qualifiers, err := common.ParseQualifiersJSON(item.qualifiers)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(qualifiers) > 0 {
+		element.SetQualifiers(qualifiers)
+	}
+	return &loadedSMENode{
+		id: item.row.DbID.Int64, parentID: item.row.ParentID, path: item.row.IDShortPath,
+		position: item.row.Position, element: element, valueVisible: item.valueVisible,
+	}, item.semanticVisible && semanticID == nil, nil
+}
+
 func buildLoadedSubmodelElementNodes(ctx context.Context, db DBQueryer, parsedRows []loadedSMERow, errorCodePrefix string) (map[int64]*loadedSMENode, map[int64][]*loadedSMENode, []*loadedSMENode, error) {
 	nodes := make(map[int64]*loadedSMENode, len(parsedRows))
 	children := make(map[int64][]*loadedSMENode, len(parsedRows))
@@ -2102,42 +2130,18 @@ func buildLoadedSubmodelElementNodes(ctx context.Context, db DBQueryer, parsedRo
 	missingSemanticReferenceSet := make(map[int64]struct{}, len(parsedRows))
 
 	for _, item := range parsedRows {
-		if !item.row.DbID.Valid {
-			return nil, nil, nil, common.NewInternalServerError(errorCodePrefix + "-NODBID Missing database id for submodel element")
+		n, needsSemanticKeys, err := buildLoadedSubmodelElementNode(item, errorCodePrefix)
+		if err != nil {
+			return nil, nil, nil, err
 		}
-
-		element, _, buildErr := builders.BuildSubmodelElement(item.row)
-		if buildErr != nil {
-			return nil, nil, nil, common.NewInternalServerError(errorCodePrefix + "-BUILDELEM " + buildErr.Error())
-		}
-
-		if semanticID, parseSemanticErr := common.ParseReferenceJSON(item.semanticPayload); parseSemanticErr != nil {
-			return nil, nil, nil, parseSemanticErr
-		} else if semanticID != nil {
-			element.SetSemanticID(semanticID)
-		} else if item.semanticVisible {
-			if _, exists := missingSemanticReferenceSet[item.row.DbID.Int64]; !exists {
-				missingSemanticReferenceSet[item.row.DbID.Int64] = struct{}{}
-				missingSemanticReferenceIDs = append(missingSemanticReferenceIDs, item.row.DbID.Int64)
+		if needsSemanticKeys {
+			if _, seen := missingSemanticReferenceSet[n.id]; !seen {
+				missingSemanticReferenceSet[n.id] = struct{}{}
+				missingSemanticReferenceIDs = append(missingSemanticReferenceIDs, n.id)
 			}
 		}
-
-		if qualifiers, parseQualifiersErr := common.ParseQualifiersJSON(item.qualifiers); parseQualifiersErr != nil {
-			return nil, nil, nil, parseQualifiersErr
-		} else if len(qualifiers) > 0 {
-			element.SetQualifiers(qualifiers)
-		}
-
-		n := &loadedSMENode{
-			id:           item.row.DbID.Int64,
-			parentID:     item.row.ParentID,
-			path:         item.row.IDShortPath,
-			position:     item.row.Position,
-			element:      element,
-			valueVisible: item.valueVisible,
-		}
 		nodes[n.id] = n
-		elementsByID[n.id] = element
+		elementsByID[n.id] = n.element
 	}
 
 	if len(missingSemanticReferenceIDs) > 0 {

@@ -204,6 +204,8 @@ type SubmodelElementRow struct {
 	ModelType int64 `json:"model_type"`
 	// Value contains the actual value data of the submodel element as JSON data
 	Value *json.RawMessage `json:"value"`
+	// PropertyValue carries typed columns when the query projects the Property directly.
+	PropertyValue *PropertyValueRow `json:"-"`
 	// SemanticID is a reference to a semantic definition as JSON data
 	SemanticID *json.RawMessage `json:"semanticId"`
 	// SemanticIDReferred contains referred semantic ID references as JSON data

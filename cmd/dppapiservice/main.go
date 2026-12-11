@@ -67,6 +67,9 @@ func runServer(ctx context.Context, configPath string) error {
 		return err
 	}
 
+	if dppapiservice.ProtectedLookupRequested(cfg) {
+		return dppapiservice.RunProtectedProductLookup(ctx, cfg)
+	}
 	addr := common.ServerAddress(cfg.Server)
 
 	pools, err := openSharedDatabase(ctx, cfg)
@@ -127,7 +130,7 @@ func runServer(ctx context.Context, configPath string) error {
 }
 
 func openSharedDatabase(ctx context.Context, cfg *common.Config) (*common.PostgresPools, error) {
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "dppapiservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg, "dppapiservice", common.CURRENT_DATABASE_VERSION)
 	if err != nil {
 		return nil, err
 	}

@@ -83,6 +83,9 @@ func runServer(ctx context.Context, configPath string) error {
 		AuditIdentityMode:    cfg.History.AuditIdentityMode,
 	})
 	history.AddServiceProfiles(common.AASRepositoryHistoryServiceProfile)
+	if cfg.PolicyEnforcementEnabled {
+		return aasenvironment.RunProtectedRepository(ctx, cfg, aasenvironment.ShellServiceName)
+	}
 	if err = history.ConfigureEvidence(ctx, cfg.History.Evidence); err != nil {
 		return err
 	}
@@ -126,7 +129,7 @@ func runServer(ctx context.Context, configPath string) error {
 
 	slog.InfoContext(ctx, "connecting to PostgreSQL")
 
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "aasrepositoryservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg, "aasrepositoryservice", common.CURRENT_DATABASE_VERSION)
 	if err != nil {
 		slog.ErrorContext(ctx, "database connection failed", "error.code", "AASREPOSITORY-DB-CONNECT", "error", err)
 		return err

@@ -95,12 +95,12 @@ func TestReadDownloadFileMetadataReportsMissingFileAsNotFound(t *testing.T) {
 }
 
 func TestResolveDownloadFileNameUsesAttachmentForEmptyPath(t *testing.T) {
-	fileName := resolveDownloadFileName(sql.NullString{}, sql.NullString{}, "")
+	fileName := ResolveDownloadFileName(sql.NullString{}, sql.NullString{}, "")
 	require.Equal(t, "attachment", fileName)
 }
 
 func TestResolveDownloadFileNameUsesFileValueWhenMetadataIsEmpty(t *testing.T) {
-	fileName := resolveDownloadFileName(
+	fileName := ResolveDownloadFileName(
 		sql.NullString{String: "", Valid: true},
 		sql.NullString{String: "/aasx/files/manual.pdf", Valid: true},
 		"Documents.Manual",

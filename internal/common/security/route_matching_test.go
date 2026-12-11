@@ -34,8 +34,25 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	"github.com/go-chi/chi/v5"
 )
+
+func TestCompiledRuleRoutesKeepWildcardSemanticsWhenSharingPatterns(t *testing.T) {
+	raw := grammar.ObjectItem{Kind: grammar.Route, Route: &grammar.RouteValue{Route: "/shell-descriptors/*"}}
+	descriptor := grammar.ObjectItem{Kind: grammar.Descriptor, Descriptor: &grammar.DescriptorValue{Scope: "$aasdesc", ID: grammar.Identifier{IsAll: true}}}
+	rules := []materializedRule{{objs: []grammar.ObjectItem{raw, descriptor}}, {objs: []grammar.ObjectItem{raw}}}
+	if err := prepareRuleRoutes(rules, "/api"); err != nil {
+		t.Fatal(err)
+	}
+	if rules[0].routes[0].routes[0].pattern != rules[1].routes[0].routes[0].pattern {
+		t.Fatal("identical configured patterns were compiled separately")
+	}
+	path := "/api/shell-descriptors/a/other"
+	if !rules[0].routes[:1].match(path, "/api", nil).access || rules[0].routes[1:].match(path, "/api", nil).access {
+		t.Fatal("configured ROUTE and mapped DESCRIPTOR must retain their own wildcard semantics")
+	}
+}
 
 func TestCanonicalAuthorizationPathKeepsSeparatorsOfTheRouter(t *testing.T) {
 	t.Parallel()
@@ -312,4 +329,24 @@ func mustParseRequestURL(t *testing.T, requestPath string) *url.URL {
 		t.Fatalf("url.Parse(%q) error = %v", requestPath, err)
 	}
 	return parsed
+}
+
+func matchRoutePattern(pattern string, authorizationPath string, segmentWildcards bool) bool {
+	compiled, err := compileRoutePattern(pattern, segmentWildcards)
+	if err != nil {
+		return false
+	}
+	return compiled.MatchString(normalizeRoutePath(authorizationPath))
+}
+
+// matchRouteACL matches a ROUTE object. "*" matches any units, including
+// separators.
+func matchRouteACL(pattern, authorizationPath string) bool {
+	return matchRoutePattern(pattern, authorizationPath, false)
+}
+
+// matchRouteANT matches a route mapped from IDENTIFIABLE, REFERABLE or
+// DESCRIPTOR objects. "**" matches any units and "*" the units of one segment.
+func matchRouteANT(pattern, authorizationPath string) bool {
+	return matchRoutePattern(pattern, authorizationPath, true)
 }

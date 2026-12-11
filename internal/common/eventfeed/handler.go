@@ -40,12 +40,15 @@ import (
 const httpComponent = "EVENTFEED"
 
 // RegisterRoutes mounts the Event Feed HTTP endpoints on r if svc is enabled.
-func RegisterRoutes(r chi.Router, svc *Service) {
+func RegisterRoutes(r chi.Router, svc *Service, middleware ...func(http.Handler) http.Handler) {
 	if r == nil || svc == nil || !svc.cfg.Enabled {
 		return
 	}
-	r.Get("/events", svc.handleGetEvents)
-	r.Get("/.well-known/event-feed.json", svc.handleGetCapabilities)
+	if len(middleware) != 0 {
+		r = r.With(middleware...)
+	}
+	r.Get(EventsPath, svc.handleGetEvents)
+	r.Get(CapabilitiesPath, svc.handleGetCapabilities)
 	r.Get(SchemaPath+"/{schema}", handleSchema)
 }
 

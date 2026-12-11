@@ -27,10 +27,17 @@
 package dppapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/FriedJannik/aas-go-sdk/jsonization"
+	"github.com/FriedJannik/aas-go-sdk/types"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common"
+	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 )
 
 // DPPRepositoryRouter exposes DPP repository service operations as HTTP handlers.
@@ -90,11 +97,11 @@ func (r *DPPRepositoryRouter) Routes() Routes {
 func (r *DPPRepositoryRouter) ReadDPPById(w http.ResponseWriter, req *http.Request) {
 	representation, invalid := queryRepresentation(req)
 	if invalid != nil {
-		r.write(w, *invalid, nil)
+		writeDPPResponse(w, *invalid, nil)
 		return
 	}
 	response, err := r.service.ReadDPPById(req.Context(), pathParam(req, "dppId"), representation)
-	r.write(w, response, err)
+	writeDPPResponse(w, response, err)
 }
 
 // DeleteDPPById handles DELETE /v1/dpps/{dppId}.
@@ -104,7 +111,15 @@ func (r *DPPRepositoryRouter) ReadDPPById(w http.ResponseWriter, req *http.Reque
 //   - req: HTTP request containing the dppId path value
 func (r *DPPRepositoryRouter) DeleteDPPById(w http.ResponseWriter, req *http.Request) {
 	response, err := r.service.DeleteDPPById(req.Context(), pathParam(req, "dppId"))
-	r.write(w, response, err)
+	writeDPPResponse(w, response, err)
+}
+
+// PassportDeleteHandler removes the addressed passport through a scoped writer.
+func PassportDeleteHandler(remove func(context.Context, string) (int, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		status, err := remove(req.Context(), pathParam(req, "dppId"))
+		writeProtectedDPPMutation(w, status, nil, err)
+	}
 }
 
 // UpdateDPPById handles PATCH /v1/dpps/{dppId}.
@@ -114,16 +129,16 @@ func (r *DPPRepositoryRouter) DeleteDPPById(w http.ResponseWriter, req *http.Req
 //   - req: HTTP request containing the dppId path value and patch body
 func (r *DPPRepositoryRouter) UpdateDPPById(w http.ResponseWriter, req *http.Request) {
 	if invalid := queryCompressedWriteRepresentation(req, "UPDDPP"); invalid != nil {
-		r.write(w, *invalid, nil)
+		writeDPPResponse(w, *invalid, nil)
 		return
 	}
 	body, err := readRequestBody(w, req)
 	if err != nil {
-		r.write(w, requestBodyErrorResponse("UPDDPP", err), nil)
+		writeDPPResponse(w, requestBodyErrorResponse("UPDDPP", err), nil)
 		return
 	}
 	response, err := r.service.UpdateDPPFromJSON(req.Context(), pathParam(req, "dppId"), body)
-	r.write(w, response, err)
+	writeDPPResponse(w, response, err)
 }
 
 // CreateDPP handles POST /v1/dpps.
@@ -132,17 +147,81 @@ func (r *DPPRepositoryRouter) UpdateDPPById(w http.ResponseWriter, req *http.Req
 //   - w: HTTP response writer used to encode the DPP response
 //   - req: HTTP request containing the DPP creation body
 func (r *DPPRepositoryRouter) CreateDPP(w http.ResponseWriter, req *http.Request) {
+	serveDPPCreate(w, req, r.service.CreateDPPFromJSON)
+}
+
+// PassportCreateHandler uses the ordinary collection route decoder and success representation.
+func PassportCreateHandler(mode commonmodel.VerificationMode, create func(context.Context, string, []byte, string, error) (int, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		serveDPPCreate(w, req, func(ctx context.Context, body []byte) (ImplResponse, error) {
+			header, aas, submodels, err := prepareDPPCreate(body)
+			if err != nil {
+				return errorResponse(http.StatusBadRequest, err), nil
+			}
+			step, problem := verifyDPPCreate(mode, aas, submodels)
+			if problem == nil {
+				body, err = dppCreateCommand(body, header, submodels)
+				if err != nil {
+					return errorResponse(http.StatusServiceUnavailable, err), nil
+				}
+			}
+			status, err := create(ctx, header.DigitalProductPassportID, body, step, problem)
+			if err != nil {
+				return errorResponse(status, err), nil
+			}
+			return Response(http.StatusCreated, CreateDppResponse{DigitalProductPassportId: header.DigitalProductPassportID}), nil
+		})
+	}
+}
+
+func dppCreateCommand(body []byte, header dppHeader, submodels []types.ISubmodel) ([]byte, error) {
+	if len(submodels) == 1 || len(submodels) == 2 && len(header.ContentSpecificationIDs) == 1 &&
+		!dppTypedCreateRequired(header, submodels[1]) {
+		return body, nil
+	}
+	content := make([]map[string]any, 0, len(submodels)-1)
+	for _, member := range submodels[1:] {
+		document, err := jsonization.ToJsonable(member)
+		if err != nil {
+			return nil, fmt.Errorf("DPP-CREATE-CONTENT: %w", err)
+		}
+		content = append(content, document)
+	}
+	command, err := json.Marshal(struct {
+		Passport json.RawMessage  `json:"passport"`
+		Content  []map[string]any `json:"content"`
+	}{Passport: body, Content: content})
+	if err != nil {
+		return nil, fmt.Errorf("DPP-CREATE-COMMAND: %w", err)
+	}
+	return command, nil
+}
+
+func dppTypedCreateRequired(header dppHeader, member types.ISubmodel) bool {
+	if member.ID() != contentSubmodelID(header.DigitalProductPassportID, header.ContentSpecificationIDs[0]) {
+		return true
+	}
+	for _, element := range member.SubmodelElements() {
+		property, ok := element.(*types.Property)
+		if !ok || property.ValueType() != types.DataTypeDefXSDString {
+			return true
+		}
+	}
+	return false
+}
+
+func serveDPPCreate(w http.ResponseWriter, req *http.Request, create func(context.Context, []byte) (ImplResponse, error)) {
 	if invalid := queryCompressedWriteRepresentation(req, "CREATEDPP"); invalid != nil {
-		r.write(w, *invalid, nil)
+		writeDPPResponse(w, *invalid, nil)
 		return
 	}
 	body, err := readRequestBody(w, req)
 	if err != nil {
-		r.write(w, requestBodyErrorResponse("CREATEDPP", err), nil)
+		writeDPPResponse(w, requestBodyErrorResponse("CREATEDPP", err), nil)
 		return
 	}
-	response, err := r.service.CreateDPPFromJSON(req.Context(), body)
-	r.write(w, response, err)
+	response, err := create(req.Context(), body)
+	writeDPPResponse(w, response, err)
 }
 
 // ReadDPPByProductId handles GET /v1/dppsByProductId/{productId}.
@@ -153,11 +232,136 @@ func (r *DPPRepositoryRouter) CreateDPP(w http.ResponseWriter, req *http.Request
 func (r *DPPRepositoryRouter) ReadDPPByProductId(w http.ResponseWriter, req *http.Request) {
 	representation, invalid := queryRepresentation(req)
 	if invalid != nil {
-		r.write(w, *invalid, nil)
+		writeDPPResponse(w, *invalid, nil)
 		return
 	}
 	response, err := r.service.ReadDPPByProductId(req.Context(), pathParam(req, "productId"), representation)
-	r.write(w, response, err)
+	writeDPPResponse(w, response, err)
+}
+
+// ProductLookupHandler serves a scoped single-product read with the ordinary representation and error contract.
+func ProductLookupHandler(lookup func(context.Context, string, string) (int, json.RawMessage, error)) http.HandlerFunc {
+	return passportLookupHandler("productId", lookup)
+}
+
+// PassportByIDHandler serves the scoped single-passport resource with its ordinary representation contract.
+func PassportByIDHandler(lookup func(context.Context, string, string) (int, json.RawMessage, error)) http.HandlerFunc {
+	return passportLookupHandler("dppId", lookup)
+}
+
+func passportLookupHandler(parameter string, lookup func(context.Context, string, string) (int, json.RawMessage, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		representation, invalid := queryRepresentation(req)
+		if invalid != nil {
+			writeDPPResponse(w, *invalid, nil)
+			return
+		}
+		status, document, err := lookup(req.Context(), pathParam(req, parameter), string(representation))
+		writeProtectedDPPRead(w, status, document, err)
+	}
+}
+
+// PassportPatchHandler uses the ordinary DPP decoding and HTTP representation for a fixed metadata mutation.
+func PassportPatchHandler(update func(context.Context, string, []byte) (int, json.RawMessage, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if invalid := queryCompressedWriteRepresentation(req, "UPDDPP"); invalid != nil {
+			writeDPPResponse(w, *invalid, nil)
+			return
+		}
+		body, err := readRequestBody(w, req)
+		if err != nil {
+			writeDPPResponse(w, requestBodyErrorResponse("UPDDPP", err), nil)
+			return
+		}
+		if _, err = decodeDPPPatchDocument(body); err != nil {
+			writeDPPResponse(w, errorResponse(http.StatusBadRequest, err), nil)
+			return
+		}
+		status, document, err := update(req.Context(), pathParam(req, "dppId"), body)
+		writeProtectedDPPMutation(w, status, document, err)
+	}
+}
+
+func writeProtectedDPPRead(w http.ResponseWriter, status int, document any, err error) {
+	if common.IsErrDenied(err) {
+		_ = common.WriteErrorResponse(w, errors.New("access denied"), http.StatusForbidden, "Middleware", "Rules", "Denied")
+		return
+	}
+	if err != nil {
+		writeDPPResponse(w, errorResponse(status, err), nil)
+		return
+	}
+	writeDPPResponse(w, Response(status, document), nil)
+}
+
+// ElementLookupHandler preserves the DPP query and normalized element path contract.
+func ElementLookupHandler(lookup func(context.Context, string, string, string) (int, json.RawMessage, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		representation, invalid := queryRepresentation(req)
+		if invalid != nil {
+			writeDPPResponse(w, *invalid, nil)
+			return
+		}
+		element := elementIdPathParam(req)
+		if err := validateDPPElementPath(element); err != nil {
+			writeDPPResponse(w, mapPersistenceError(err, http.StatusBadRequest), nil)
+			return
+		}
+		status, doc, err := lookup(req.Context(), pathParam(req, "dppId"), element, string(representation))
+		if len(doc) == 0 {
+			writeProtectedDPPRead(w, status, nil, err)
+			return
+		}
+		writeProtectedDPPRead(w, status, doc, err)
+	}
+}
+
+// ElementPatchHandler uses the published request grammar and compressed scalar response.
+func ElementPatchHandler(update func(context.Context, string, string, []byte) (int, json.RawMessage, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if invalid := queryCompressedWriteRepresentation(req, "UPDELEM"); invalid != nil {
+			writeDPPResponse(w, *invalid, nil)
+			return
+		}
+		body, err := readRequestBody(w, req)
+		if err != nil {
+			writeDPPResponse(w, requestBodyErrorResponse("UPDELEM", err), nil)
+			return
+		}
+		element := elementIdPathParam(req)
+		value, invalid := decodeDPPElementPatch(element, body)
+		if invalid != nil {
+			writeDPPResponse(w, *invalid, nil)
+			return
+		}
+		if err := validateDPPElementPath(element); err != nil {
+			writeDPPResponse(w, mapPersistenceError(err, http.StatusBadRequest), nil)
+			return
+		}
+		serialized, err := json.Marshal(value)
+		if err != nil {
+			writeDPPResponse(w, errorResponse(http.StatusBadRequest, fmt.Errorf("DPP-UPDELEM-ENCODE encode element value: %w", err)), nil)
+			return
+		}
+		status, document, err := update(req.Context(), pathParam(req, "dppId"), element, serialized)
+		writeProtectedDPPMutation(w, status, document, err)
+	}
+}
+
+func writeProtectedDPPMutation(w http.ResponseWriter, status int, document json.RawMessage, err error) {
+	if common.IsErrDenied(err) {
+		_ = common.WriteErrorResponse(w, errors.New("access denied"), http.StatusForbidden, "Middleware", "Rules", "Denied")
+		return
+	}
+	if err != nil {
+		writeDPPResponse(w, mapPersistenceError(err, status), nil)
+		return
+	}
+	if len(document) == 0 {
+		writeDPPResponse(w, Response(status, nil), nil)
+		return
+	}
+	writeDPPResponse(w, Response(status, document), nil)
 }
 
 // ReadDPPVersionByIdAndDate handles GET /v1/dppsByIdAndDate/{dppId}.
@@ -166,18 +370,33 @@ func (r *DPPRepositoryRouter) ReadDPPByProductId(w http.ResponseWriter, req *htt
 //   - w: HTTP response writer used to encode the DPP response
 //   - req: HTTP request containing dppId path, date query, and representation query values
 func (r *DPPRepositoryRouter) ReadDPPVersionByIdAndDate(w http.ResponseWriter, req *http.Request) {
+	routeDatedPassport(w, req, r.service.ReadDPPVersionByIdAndDate)
+}
+
+// DatedPassportHandler uses the ordinary date and representation parsing on the database-backed route.
+func DatedPassportHandler(read func(context.Context, string, time.Time, Representation) (ImplResponse, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		routeDatedPassport(w, req, read)
+	}
+}
+
+func routeDatedPassport(w http.ResponseWriter, req *http.Request, read func(context.Context, string, time.Time, Representation) (ImplResponse, error)) {
 	date, err := time.Parse(time.RFC3339Nano, req.URL.Query().Get("date"))
 	if err != nil {
-		r.write(w, errorResponse(http.StatusBadRequest, fmt.Errorf("DPP-READDATE-PARSE parse date query parameter: %w", err)), nil)
+		writeDPPResponse(w, errorResponse(http.StatusBadRequest, fmt.Errorf("DPP-READDATE-PARSE parse date query parameter: %w", err)), nil)
 		return
 	}
 	representation, invalid := queryRepresentation(req)
 	if invalid != nil {
-		r.write(w, *invalid, nil)
+		writeDPPResponse(w, *invalid, nil)
 		return
 	}
-	response, err := r.service.ReadDPPVersionByIdAndDate(req.Context(), pathParam(req, "dppId"), date, representation)
-	r.write(w, response, err)
+	response, err := read(req.Context(), pathParam(req, "dppId"), date, representation)
+	if common.IsErrDenied(err) {
+		writeProtectedDPPMutation(w, http.StatusForbidden, nil, err)
+		return
+	}
+	writeDPPResponse(w, response, err)
 }
 
 // ReadDPPIdsByProductIds handles POST /v1/dppsByProductIds.
@@ -186,24 +405,48 @@ func (r *DPPRepositoryRouter) ReadDPPVersionByIdAndDate(w http.ResponseWriter, r
 //   - w: HTTP response writer used to encode the DPP ID search response
 //   - req: HTTP request containing product IDs body plus limit and cursor query values
 func (r *DPPRepositoryRouter) ReadDPPIdsByProductIds(w http.ResponseWriter, req *http.Request) {
+	routeDPPProductIDs(w, req, r.service.ReadDPPIdsByProductIds)
+}
+
+// ProductIDsLookupHandler adapts the existing DPP request and response contract to a scoped identifier lookup.
+func ProductIDsLookupHandler(lookup func(context.Context, []string, int32, string) ([]string, string, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		routeDPPProductIDs(w, req, func(ctx context.Context, request ReadDppIdsByProductIdsRequest, limit int32, cursor string) (ImplResponse, error) {
+			ids, next, err := lookup(ctx, request.ProductIds, limitOrDefault(limit), cursor)
+			if common.IsErrDenied(err) {
+				return ImplResponse{}, err
+			}
+			if err != nil {
+				return mapPersistenceError(err, http.StatusInternalServerError), nil
+			}
+			return Response(http.StatusOK, DppidSearchResult{Items: ids, Cursor: next}), nil
+		})
+	}
+}
+
+func routeDPPProductIDs(w http.ResponseWriter, req *http.Request, resolve func(context.Context, ReadDppIdsByProductIdsRequest, int32, string) (ImplResponse, error)) {
 	var request ReadDppIdsByProductIdsRequest
 	decoder := json.NewDecoder(http.MaxBytesReader(w, req.Body, maxDPPRequestBodyBytes))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
-		r.write(w, requestBodyDecodeErrorResponse("READIDS", err), nil)
+		writeDPPResponse(w, requestBodyDecodeErrorResponse("READIDS", err), nil)
 		return
 	}
 	if err := validateReadDPPIdsRequest(request); err != nil {
-		r.write(w, errorResponse(http.StatusBadRequest, err), nil)
+		writeDPPResponse(w, errorResponse(http.StatusBadRequest, err), nil)
 		return
 	}
 	limit, invalid := queryReadDPPIDsLimit(req)
 	if invalid != nil {
-		r.write(w, *invalid, nil)
+		writeDPPResponse(w, *invalid, nil)
 		return
 	}
-	response, err := r.service.ReadDPPIdsByProductIds(req.Context(), request, limit, req.URL.Query().Get("cursor"))
-	r.write(w, response, err)
+	response, err := resolve(req.Context(), request, limit, req.URL.Query().Get("cursor"))
+	if common.IsErrDenied(err) {
+		_ = common.WriteErrorResponse(w, errors.New("access denied"), http.StatusForbidden, "Middleware", "Rules", "Denied")
+		return
+	}
+	writeDPPResponse(w, response, err)
 }
 
 // ReadDataElement handles GET /v1/dpps/{dppId}/elements/{elementIdPath}.
@@ -214,11 +457,11 @@ func (r *DPPRepositoryRouter) ReadDPPIdsByProductIds(w http.ResponseWriter, req 
 func (r *DPPRepositoryRouter) ReadDataElement(w http.ResponseWriter, req *http.Request) {
 	representation, invalid := queryRepresentation(req)
 	if invalid != nil {
-		r.write(w, *invalid, nil)
+		writeDPPResponse(w, *invalid, nil)
 		return
 	}
 	response, err := r.service.ReadDataElement(req.Context(), pathParam(req, "dppId"), elementIdPathParam(req), representation)
-	r.write(w, response, err)
+	writeDPPResponse(w, response, err)
 }
 
 // UpdateDataElement handles PATCH /v1/dpps/{dppId}/elements/{elementIdPath}.
@@ -228,19 +471,19 @@ func (r *DPPRepositoryRouter) ReadDataElement(w http.ResponseWriter, req *http.R
 //   - req: HTTP request containing dppId, elementIdPath, and replacement element body
 func (r *DPPRepositoryRouter) UpdateDataElement(w http.ResponseWriter, req *http.Request) {
 	if invalid := queryCompressedWriteRepresentation(req, "UPDELEM"); invalid != nil {
-		r.write(w, *invalid, nil)
+		writeDPPResponse(w, *invalid, nil)
 		return
 	}
 	body, err := readRequestBody(w, req)
 	if err != nil {
-		r.write(w, requestBodyErrorResponse("UPDELEM", err), nil)
+		writeDPPResponse(w, requestBodyErrorResponse("UPDELEM", err), nil)
 		return
 	}
 	response, err := r.service.UpdateDataElementFromJSON(req.Context(), pathParam(req, "dppId"), elementIdPathParam(req), body)
-	r.write(w, response, err)
+	writeDPPResponse(w, response, err)
 }
 
-func (r *DPPRepositoryRouter) write(w http.ResponseWriter, response ImplResponse, err error) {
+func writeDPPResponse(w http.ResponseWriter, response ImplResponse, err error) {
 	if err != nil {
 		response = errorResponse(http.StatusInternalServerError, err)
 	}

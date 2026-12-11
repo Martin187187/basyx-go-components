@@ -35,15 +35,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	aasx "github.com/aas-core-works/aas-package3-golang/v2"
 	"github.com/doug-martin/goqu/v9"
 	"github.com/doug-martin/goqu/v9/exp"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/asyncjob"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/binarycontent"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/conditional"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/pagination"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 )
 
 // PackageContentType is the media type of every AASX package in the AASX File Server API.
@@ -66,8 +69,10 @@ type PackageBinary struct {
 
 // AASXFileServerDatabase exposes package persistence operations.
 type AASXFileServerDatabase struct {
-	db       *sql.DB
-	readerDB *sql.DB
+	db              *sql.DB
+	readerDB        *sql.DB
+	protectedReader *dbpolicy.Reader
+	protectedWriter *dbpolicy.Writer
 }
 
 // NewAASXFileServerDatabaseFromPools creates an AASX backend from caller-owned
@@ -83,12 +88,25 @@ func NewAASXFileServerDatabaseFromPools(writer *sql.DB, reader *sql.DB) (*AASXFi
 	return &AASXFileServerDatabase{db: writer, readerDB: reader}, nil
 }
 
+// SetProtectedReader installs the signed package reader on the guarded mount.
+func (p *AASXFileServerDatabase) SetProtectedReader(reader *dbpolicy.Reader) {
+	p.protectedReader = reader
+}
+
+// SetProtectedWriter installs the signed writer for guarded package mutations.
+func (p *AASXFileServerDatabase) SetProtectedWriter(writer *dbpolicy.Writer) {
+	p.protectedWriter = writer
+}
+
 func (p *AASXFileServerDatabase) readDB(ctx context.Context) *sql.DB {
 	return common.PostgresReadPool(ctx, p.db, p.readerDB)
 }
 
 // ListPackages returns package metadata for a page and the next cursor identifier, if any.
 func (p *AASXFileServerDatabase) ListPackages(ctx context.Context, limit int32, cursorID int64, aasID string) ([]PackageRecord, int64, error) {
+	if p.protectedReader != nil {
+		return p.listProtectedPackages(ctx, limit, cursorID, aasID)
+	}
 	var records []PackageRecord
 	var nextCursor int64
 	err := common.ExecuteInReadTransaction(ctx, p.readDB(ctx), "AASXFS-LISTPACKAGES-STARTTX", "AASXFS-LISTPACKAGES-COMMIT", func(tx *sql.Tx) error {
@@ -97,6 +115,21 @@ func (p *AASXFileServerDatabase) ListPackages(ctx context.Context, limit int32, 
 		return txErr
 	})
 	return records, nextCursor, err
+}
+
+func (p *AASXFileServerDatabase) listProtectedPackages(ctx context.Context, limit int32, cursorID int64, aasID string) ([]PackageRecord, int64, error) {
+	if limit <= 0 {
+		limit = common.DefaultPageLimit(ctx)
+	}
+	packages, cursor, err := p.protectedReader.ReadAASXPackagePage(ctx, p.db, limit, cursorID, strings.TrimSpace(aasID))
+	if err != nil {
+		return nil, 0, err
+	}
+	result := make([]PackageRecord, 0, len(packages))
+	for _, descriptor := range packages {
+		result = append(result, PackageRecord{PackageID: descriptor.Identifier, AASIDs: descriptor.AASIDs})
+	}
+	return result, cursor, nil
 }
 
 func (p *AASXFileServerDatabase) listPackagesInTransaction(ctx context.Context, tx *sql.Tx, limit int32, cursorID int64, aasID string) ([]PackageRecord, int64, error) {
@@ -228,6 +261,9 @@ func (p *AASXFileServerDatabase) putPackage(ctx context.Context, packageID strin
 	if err := validatePackageForUpload(file, common.AASXLimitsFromContext(ctx)); err != nil {
 		return nil, false, err
 	}
+	if p.protectedWriter != nil {
+		return p.storeProtectedPackage(ctx, packageID, file, normalizedAASIDs, resolvedFileName, allowUpdate)
+	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return nil, false, common.NewInternalServerError("AASXFS-PUTPACKAGE-SEEK " + err.Error())
 	}
@@ -243,6 +279,49 @@ func (p *AASXFileServerDatabase) putPackage(ctx context.Context, packageID strin
 		return nil, false, err
 	}
 	return record, updated, nil
+}
+
+func (p *AASXFileServerDatabase) storeProtectedPackage(ctx context.Context, packageID string, file common.StagedUpload, aasIDs []string, name string, allowUpdate bool) (*PackageRecord, bool, error) {
+	if err := validateProtectedPackageMetadata(name, aasIDs); err != nil {
+		return nil, false, err
+	}
+	if allowUpdate {
+		stored, err := p.protectedWriter.PutAASXPackage(ctx, file, packageID, name, aasIDs)
+		if err != nil {
+			return nil, false, err
+		}
+		return storedPackage{packageID: packageID, fileName: stored.FileName, aasIDs: aasIDs}.record(stored.DBID), stored.Existed, nil
+	}
+	if name == "" {
+		name = packageID + ".aasx"
+	}
+	dbID, err := p.protectedWriter.CreateAASXPackage(ctx, file, packageID, name, aasIDs)
+	if err != nil {
+		return nil, false, err
+	}
+	return storedPackage{packageID: packageID, fileName: name, aasIDs: aasIDs}.record(dbID), false, nil
+}
+
+// AcceptScopedAsyncPackage uses the same package metadata normalization as the ordinary writer.
+func AcceptScopedAsyncPackage(ctx context.Context, jobs *dbpolicy.AASXAsyncJobs, file common.StagedUpload, opts asyncjob.StartOptions, aasIDs []string, name string) (string, common.StagedUpload, error) {
+	identifiers := normalizeAASIDs(aasIDs)
+	filename := normalizeFileName(name)
+	if err := validateProtectedPackageMetadata(filename, identifiers); err != nil {
+		return "", nil, err
+	}
+	return jobs.Accept(ctx, file, opts, filename, identifiers)
+}
+
+func validateProtectedPackageMetadata(name string, aasIDs []string) error {
+	if !utf8.ValidString(name) {
+		return common.NewInternalServerError("AASXFS-PACKAGE-METADATA invalid UTF-8 package filename")
+	}
+	for _, id := range aasIDs {
+		if !utf8.ValidString(id) {
+			return common.NewInternalServerError("AASXFS-PACKAGE-METADATA invalid UTF-8 AAS identifier")
+		}
+	}
+	return nil
 }
 
 // authorizePackageUpsert enforces the right that the upsert actually needs.
@@ -389,6 +468,13 @@ func touchPackage(ctx context.Context, tx *sql.Tx, packageID string, op conditio
 //   - *PackageBinary: Metadata and caller-owned content stream.
 //   - error: Not-found, query, transaction, or large-object open error.
 func (p *AASXFileServerDatabase) GetPackageByID(ctx context.Context, packageID string) (*PackageBinary, error) {
+	if p.protectedReader != nil {
+		name, content, err := p.protectedReader.OpenAASXPackage(ctx, p.db, packageID)
+		if err != nil {
+			return nil, err
+		}
+		return &PackageBinary{PackageRecord: PackageRecord{PackageID: packageID, FileName: name}, Content: content}, nil
+	}
 	tx, err := common.BeginReadTransaction(ctx, p.readDB(ctx))
 	if err != nil {
 		return nil, common.NewInternalServerError("AASXFS-GETPACKAGE-STARTTX " + err.Error())
@@ -444,6 +530,13 @@ func (p *AASXFileServerDatabase) GetPackageByID(ctx context.Context, packageID s
 
 // DeletePackageByID removes a package and unlinks its PostgreSQL large object.
 func (p *AASXFileServerDatabase) DeletePackageByID(ctx context.Context, packageID string) error {
+	if p.protectedWriter != nil {
+		err := p.protectedWriter.DeleteResource(ctx, dbpolicy.AASXPackageCollection, packageID)
+		if common.IsErrNotFound(err) {
+			return packageDeleteMissing()
+		}
+		return err
+	}
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return common.NewInternalServerError("AASXFS-DELETEPACKAGE-STARTTX " + err.Error())
@@ -469,7 +562,7 @@ func (p *AASXFileServerDatabase) DeletePackageByID(ctx context.Context, packageI
 	var fileOID int64
 	if err = tx.QueryRowContext(ctx, selectSQL, selectArgs...).Scan(&packageDBID, &fileOID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return common.NewErrNotFound("AASXFS-DELETEPACKAGE-NOTFOUND package not found")
+			return packageDeleteMissing()
 		}
 		return common.NewInternalServerError("AASXFS-DELETEPACKAGE-SELECT " + err.Error())
 	}
@@ -500,6 +593,10 @@ func (p *AASXFileServerDatabase) DeletePackageByID(ctx context.Context, packageI
 	}
 	committed = true
 	return nil
+}
+
+func packageDeleteMissing() error {
+	return common.NewErrNotFound("AASXFS-DELETEPACKAGE-NOTFOUND package not found")
 }
 
 func (p *AASXFileServerDatabase) getAASIDsTx(ctx context.Context, queryable interface {

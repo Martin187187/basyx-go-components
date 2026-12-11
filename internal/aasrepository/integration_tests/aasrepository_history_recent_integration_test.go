@@ -33,6 +33,8 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
+
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/testenv"
 	"time"
 
 	"github.com/doug-martin/goqu/v9"
@@ -85,9 +87,7 @@ func TestAASRepositoryHistoryRecentChangesAndBatchAssetKind(t *testing.T) {
 	require.Equal(t, "Batch", current["assetInformation"].(map[string]any)["assetKind"])
 	require.Equal(t, "type-v1", current["assetInformation"].(map[string]any)["assetType"])
 
-	time.Sleep(30 * time.Millisecond)
-	v1Date := time.Now().UTC()
-	time.Sleep(30 * time.Millisecond)
+	v1Date := testenv.LatestHistoryTime(t, integrationTestDSN, "aas_history", aasID)
 
 	updatedAtV2 := "2026-01-02T03:04:07Z"
 	updateBody := fmt.Sprintf(`{
@@ -132,7 +132,7 @@ func TestAASRepositoryHistoryRecentChangesAndBatchAssetKind(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, "type-v1", historical["assetInformation"].(map[string]any)["assetType"])
 
-	latestHistorical, status, err := getJSONResponse(fmt.Sprintf("%s/shells/%s/$history?date=%s", baseURL, encodedAASID, time.Now().UTC().Format(time.RFC3339Nano)))
+	latestHistorical, status, err := getJSONResponse(fmt.Sprintf("%s/shells/%s/$history?date=%s", baseURL, encodedAASID, testenv.LatestHistoryTime(t, integrationTestDSN, "aas_history", aasID).Format(time.RFC3339Nano)))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, "type-v3-child", latestHistorical["assetInformation"].(map[string]any)["assetType"])
@@ -164,7 +164,7 @@ func TestAASRepositoryHistoryRecentChangesAndBatchAssetKind(t *testing.T) {
 	require.Equal(t, http.StatusNoContent, status)
 	requireAASHistoryPayloadTypes(t, aasID, []string{"snapshot", "diff", "diff", "snapshot"})
 
-	status, err = getResponseStatus(fmt.Sprintf("%s/shells/%s/$history?date=%s", baseURL, encodedAASID, time.Now().UTC().Format(time.RFC3339Nano)))
+	status, err = getResponseStatus(fmt.Sprintf("%s/shells/%s/$history?date=%s", baseURL, encodedAASID, testenv.LatestHistoryTime(t, integrationTestDSN, "aas_history", aasID).Format(time.RFC3339Nano)))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusNotFound, status)
 

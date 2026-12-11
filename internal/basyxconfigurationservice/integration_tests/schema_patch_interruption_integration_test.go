@@ -23,7 +23,7 @@
 * SPDX-License-Identifier: MIT
 ******************************************************************************/
 
-package integrationtests
+package integration_tests
 
 import (
 	"context"
@@ -33,9 +33,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/doug-martin/goqu/v9"
 	"github.com/eclipse-basyx/basyx-go-components/internal/basyxconfigurationservice/sequences"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
-	"github.com/eclipse-basyx/basyx-go-components/internal/common/testenv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,27 +43,10 @@ const (
 	serviceName        = "basyxconfigurationservice"
 	blockingPatchSQL   = "SELECT pg_sleep(60);"
 	interruptTimeout   = 30 * time.Second
-	readinessTimeout   = 60 * time.Second
 	pollInterval       = 100 * time.Millisecond
 	startVersion       = "v1.0.0"
 	blockedPatchTarget = "v1.0.1"
 )
-
-var databaseDSN = testenv.PostgresKeywordDSNFromEnv("BASYX_IT_DB_PORT", 6432, "basyxTestDB")
-
-func TestMain(m *testing.M) {
-	runtime := testenv.NewComposeRuntimeOrExit("basyxcfg-it", []testenv.PortBinding{
-		{Name: "db", EnvVar: "BASYX_IT_DB_PORT"},
-	})
-	databaseDSN = runtime.PostgresKeywordDSN("db", "basyxTestDB")
-	os.Exit(testenv.RunComposeTestMain(m, testenv.ComposeTestMainOptions{
-		ComposeFile:     "docker_compose/docker_compose.yml",
-		ProjectName:     runtime.ProjectName,
-		Env:             runtime.Env(),
-		PreDownBeforeUp: true,
-		WaitForReady:    waitForDatabase,
-	}))
-}
 
 func TestSchemaPatchLeavesSchemaDirtyWhenMigrationSessionIsTerminated(t *testing.T) {
 	runInterruptedPatch(t, func(t *testing.T, admin *sql.DB, backendPID int64, _ context.CancelFunc) {
@@ -82,14 +65,13 @@ func TestSchemaPatchLeavesSchemaDirtyWhenMigrationIsCancelled(t *testing.T) {
 type interruptPatch func(t *testing.T, admin *sql.DB, backendPID int64, cancel context.CancelFunc)
 
 func runInterruptedPatch(t *testing.T, interrupt interruptPatch) {
-	admin := openDatabase(t)
-	_, err := admin.ExecContext(t.Context(), "DROP TABLE IF EXISTS basyxsystem")
-	require.NoError(t, err)
-
+	fixture := newEmptyScopeFixture(t, false)
+	admin := fixture.db
+	migrationDB := openSchemaPatchDatabase(t, fixture.url.String())
 	migrationCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	execCtx := &sequences.ExecutionContext{Context: migrationCtx, DB: openDatabase(t)}
-	_, err = sequences.NewSystemTable(execCtx).Execute(1)
+	execCtx := &sequences.ExecutionContext{Context: migrationCtx, DB: migrationDB}
+	_, err := sequences.NewSystemTable(execCtx).Execute(1)
 	require.NoError(t, err)
 
 	patchPath := filepath.Join(t.TempDir(), "blocking_patch.sql")
@@ -110,12 +92,12 @@ func runInterruptedPatch(t *testing.T, interrupt interruptPatch) {
 	}
 
 	requireSchemaState(t, admin, startVersion, "dirty")
-	requireNoAdvisoryLocks(t, admin)
+	requireNoSchemaPatchAdvisoryLocks(t, admin)
 }
 
-func openDatabase(t *testing.T) *sql.DB {
+func openSchemaPatchDatabase(t *testing.T, dsn string) *sql.DB {
 	t.Helper()
-	db, err := common.OpenPostgres(t.Context(), common.PostgresConfig{DSN: databaseDSN}, serviceName)
+	db, err := common.OpenPostgres(t.Context(), common.PostgresConfig{DSN: dsn}, serviceName)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_ = db.Close()
@@ -145,25 +127,18 @@ func requireSchemaState(t *testing.T, admin *sql.DB, expectedVersion string, exp
 	require.Equal(t, expectedState, state)
 }
 
-func requireNoAdvisoryLocks(t *testing.T, admin *sql.DB) {
+func requireNoSchemaPatchAdvisoryLocks(t *testing.T, admin *sql.DB) {
 	t.Helper()
+	dialect := goqu.Dialect("postgres")
+	databaseID := dialect.From("pg_database").Select("oid").
+		Where(goqu.C("datname").Eq(goqu.Func("current_database")))
+	query, args, err := dialect.From("pg_locks").Select(goqu.COUNT("*")).
+		Where(goqu.C("locktype").Eq("advisory"), goqu.C("database").Eq(databaseID)).
+		Prepared(true).ToSQL()
+	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		var locks int
-		err := admin.QueryRowContext(t.Context(), "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'").Scan(&locks)
+		err := admin.QueryRowContext(t.Context(), query, args...).Scan(&locks)
 		return err == nil && locks == 0
 	}, interruptTimeout, pollInterval, "schema advisory lock is still held")
-}
-
-func waitForDatabase() error {
-	ctx, cancel := context.WithTimeout(context.Background(), readinessTimeout)
-	defer cancel()
-	db, err := common.OpenPostgres(ctx, common.PostgresConfig{DSN: databaseDSN}, serviceName)
-	for err != nil && ctx.Err() == nil {
-		time.Sleep(pollInterval * 10)
-		db, err = common.OpenPostgres(ctx, common.PostgresConfig{DSN: databaseDSN}, serviceName)
-	}
-	if err != nil {
-		return err
-	}
-	return db.Close()
 }

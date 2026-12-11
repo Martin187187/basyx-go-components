@@ -46,6 +46,8 @@ const (
 	bulkJobExecutionTimeout  = 15 * time.Minute
 )
 
+type guardedBulkPreparer func(context.Context, string, []model.AssetAdministrationShellDescriptor, []string, asyncjob.ItemFailure) (func(context.Context) asyncjob.BulkResult, error)
+
 type aasBulkDescriptorService interface {
 	ExecuteBulkCreateAtomic(ctx context.Context, descriptors []model.AssetAdministrationShellDescriptor) asyncjob.BulkResult
 	ExecuteBulkPutAtomic(ctx context.Context, descriptors []model.AssetAdministrationShellDescriptor) asyncjob.BulkResult
@@ -56,6 +58,7 @@ type aasBulkDescriptorService interface {
 type BulkService struct {
 	descriptorService aasBulkDescriptorService
 	manager           *asyncjob.Manager
+	prepare           guardedBulkPreparer
 }
 
 // NewBulkService creates a new bulk service instance.
@@ -69,25 +72,69 @@ func NewBulkService(descriptorService aasBulkDescriptorService, manager *asyncjo
 	}
 }
 
+// NewGuardedBulkService uses a scoped persistent manager and a signed descriptor worker.
+func NewGuardedBulkService(manager *asyncjob.Manager, prepare guardedBulkPreparer) *BulkService {
+	return &BulkService{manager: manager, prepare: prepare}
+}
+
 // StartCreate starts a bulk create job.
 func (s *BulkService) StartCreate(ctx context.Context, descriptors []model.AssetAdministrationShellDescriptor) model.ImplResponse {
-	return s.start(ctx, "aas-registry.bulk.create", "CreateBulkAssetAdministrationShellDescriptors", "AASR-BULK-CREATE-COMPLETE", func(executionContext context.Context) asyncjob.BulkResult {
-		return s.descriptorService.ExecuteBulkCreateAtomic(executionContext, descriptors)
+	const operation = "CreateBulkAssetAdministrationShellDescriptors"
+	const kind = "aas-registry.bulk.create"
+	const completion = "AASR-BULK-CREATE-COMPLETE"
+	if s.prepare != nil {
+		return s.startGuarded(ctx, http.MethodPost, operation, kind, completion, descriptors, descriptorIDsFromAASDescriptors(descriptors),
+			validateBulkCreateDescriptors(descriptors))
+	}
+	return s.start(ctx, kind, operation, completion, func(worker context.Context) asyncjob.BulkResult {
+		return s.descriptorService.ExecuteBulkCreateAtomic(worker, descriptors)
 	})
+}
+
+func (s *BulkService) jobOwnerKey(ctx context.Context) string {
+	if s.prepare == nil {
+		return auth.OwnerKeyFromContext(ctx)
+	}
+	return auth.ScopedJobOwnerKey(auth.ClaimsFromContext(ctx))
 }
 
 // StartPut starts a bulk upsert job.
 func (s *BulkService) StartPut(ctx context.Context, descriptors []model.AssetAdministrationShellDescriptor) model.ImplResponse {
-	return s.start(ctx, "aas-registry.bulk.put", "PutBulkAssetAdministrationShellDescriptorsById", "AASR-BULK-PUT-COMPLETE", func(executionContext context.Context) asyncjob.BulkResult {
+	const operation = "PutBulkAssetAdministrationShellDescriptorsById"
+	const kind = "aas-registry.bulk.put"
+	const completion = "AASR-BULK-PUT-COMPLETE"
+	if s.prepare != nil {
+		return s.startGuarded(ctx, http.MethodPut, operation, kind, completion, descriptors, descriptorIDsFromAASDescriptors(descriptors), asyncjob.ItemFailure{})
+	}
+	return s.start(ctx, kind, operation, completion, func(executionContext context.Context) asyncjob.BulkResult {
 		return s.descriptorService.ExecuteBulkPutAtomic(executionContext, descriptors)
 	})
 }
 
 // StartDelete starts a bulk delete job.
 func (s *BulkService) StartDelete(ctx context.Context, aasIdentifiers []string) model.ImplResponse {
-	return s.start(ctx, "aas-registry.bulk.delete", "DeleteBulkAssetAdministrationShellDescriptorsById", "AASR-BULK-DELETE-COMPLETE", func(executionContext context.Context) asyncjob.BulkResult {
+	const operation = "DeleteBulkAssetAdministrationShellDescriptorsById"
+	const kind = "aas-registry.bulk.delete"
+	const completion = "AASR-BULK-DELETE-COMPLETE"
+	if s.prepare != nil {
+		return s.startGuarded(ctx, http.MethodDelete, operation, kind, completion, nil, normalizeAASIdentifiers(aasIdentifiers), asyncjob.ItemFailure{})
+	}
+	return s.start(ctx, kind, operation, completion, func(executionContext context.Context) asyncjob.BulkResult {
 		return s.descriptorService.ExecuteBulkDeleteAtomic(executionContext, aasIdentifiers)
 	})
+}
+
+func (s *BulkService) startGuarded(ctx context.Context, method, operation, kind, completion string,
+	descriptors []model.AssetAdministrationShellDescriptor, ids []string, failure asyncjob.ItemFailure) model.ImplResponse {
+	execute, err := s.prepare(ctx, method, descriptors, ids, failure)
+	if err != nil {
+		if common.IsErrDenied(err) {
+			return common.NewErrorResponse(err, http.StatusForbidden, "Middleware", "Rules", "Denied")
+		}
+		slog.ErrorContext(ctx, "Bulk authorization unavailable", "error.code", "AASR-BULK-PREPARE", "error", err)
+		return common.NewErrorResponse(errors.New("AASR-BULK-PREPARE bulk authorization unavailable"), http.StatusServiceUnavailable, componentName, operation, "Prepare")
+	}
+	return s.start(ctx, kind, operation, completion, execute)
 }
 
 func (s *BulkService) start(
@@ -105,14 +152,14 @@ func (s *BulkService) start(
 
 	executionContext, cancelExecution := s.manager.NewExecutionContext(ctx, bulkJobExecutionTimeout)
 	executionDeadline, _ := executionContext.Deadline()
-	handleID, err := s.manager.Start(ctx, auth.OwnerKeyFromContext(ctx), asyncjob.StartOptions{
+	handleID, err := s.manager.Start(ctx, s.jobOwnerKey(ctx), asyncjob.StartOptions{
 		JobKind:           jobKind,
 		ExecutionDeadline: executionDeadline,
 	})
 	if err != nil {
 		releaseExecutionSlot()
 		cancelExecution()
-		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, operationName, "CreateHandle")
+		return s.jobStoreFailure(err, operationName, "CreateHandle")
 	}
 
 	go s.execute(executionContext, handleID, cancelExecution, releaseExecutionSlot, completionErrorCode, execute)
@@ -143,11 +190,18 @@ func (s *BulkService) execute(
 	}
 }
 
+func (s *BulkService) jobStoreFailure(err error, operation, step string) model.ImplResponse {
+	if s.prepare != nil && common.IsPostgresErrorCode(err, "42501") {
+		return common.NewErrorResponse(errors.New("access denied"), http.StatusForbidden, componentName, operation, "Denied")
+	}
+	return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, operation, step)
+}
+
 // GetStatus returns bulk job execution status by handle id.
 func (s *BulkService) GetStatus(ctx context.Context, handleID string) model.ImplResponse {
-	record, found, err := s.manager.GetForOwner(ctx, handleID, auth.OwnerKeyFromContext(ctx))
+	record, found, err := s.manager.GetForOwner(ctx, handleID, s.jobOwnerKey(ctx))
 	if err != nil {
-		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetAsyncBulkStatus", "ReadHandle")
+		return s.jobStoreFailure(err, "GetAsyncBulkStatus", "ReadHandle")
 	}
 	if !found {
 		return common.NewErrorResponse(common.NewErrNotFound(handleID), http.StatusNotFound, componentName, "GetAsyncBulkStatus", "HandleNotFound")
@@ -167,9 +221,9 @@ func (s *BulkService) GetStatus(ctx context.Context, handleID string) model.Impl
 
 // GetResult returns a bulk job result by handle id.
 func (s *BulkService) GetResult(ctx context.Context, handleID string) model.ImplResponse {
-	record, found, err := s.manager.GetForOwner(ctx, handleID, auth.OwnerKeyFromContext(ctx))
+	record, found, err := s.manager.GetForOwner(ctx, handleID, s.jobOwnerKey(ctx))
 	if err != nil {
-		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetBulkAsyncResult", "ReadHandle")
+		return s.jobStoreFailure(err, "GetBulkAsyncResult", "ReadHandle")
 	}
 	if !found {
 		return common.NewErrorResponse(common.NewErrNotFound(handleID), http.StatusNotFound, componentName, "GetBulkAsyncResult", "HandleNotFound")
@@ -180,8 +234,8 @@ func (s *BulkService) GetResult(ctx context.Context, handleID string) model.Impl
 		return common.NewErrorResponse(runningErr, http.StatusBadRequest, componentName, "GetBulkAsyncResult", "OperationStillRunning")
 	}
 
-	if err := s.manager.DeleteForOwner(ctx, handleID, auth.OwnerKeyFromContext(ctx)); err != nil {
-		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetBulkAsyncResult", "DeleteHandle")
+	if err := s.manager.DeleteForOwner(ctx, handleID, s.jobOwnerKey(ctx)); err != nil {
+		return s.jobStoreFailure(err, "GetBulkAsyncResult", "DeleteHandle")
 	}
 
 	if record.ExecutionState == "Failed" {

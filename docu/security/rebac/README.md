@@ -21,9 +21,12 @@ ABAC syntax, evaluator semantics, policy management and existing
 configurations are unchanged. With `rebac.enabled=false` (the default) no
 ReBAC code is wired into the routers and every service behaves exactly as
 before. Relationships are stored in the BaSyx PostgreSQL database and
-evaluated there as part of each query. There is no external authorization
-service, and all services sharing one database share the same
-relationships.
+evaluated there as part of each query. In the default engine, every service
+using the database shares its relationships. After the one-way scoped
+migration in the enforcement rehearsal, services with the same policy
+scope share relationships. Different scopes have independent grants, invitations
+and approved links even when their services use the same business rows.
+[Scoped migration guide](../POLICY_ENFORCEMENT_CUTOVER.md)
 
 ## Which guide do I need?
 
@@ -135,5 +138,6 @@ Therefore:
 The following stay **ABAC-only**; a ReBAC grant never gives access to them:
 history endpoints (`$history`), `$recent-changes`, event feeds, `$signed`
 representations, `/verify`, historical passports (`/v1/dppsByIdAndDate`),
-the ABAC policy management API, the Company Lookup service and the Digital
-Twin Registry.
+the ABAC policy management API and the Digital Twin Registry.
+
+Standalone Company Lookup exposes five public operations. Callers can list and create companies at `/companies` and read, replace or delete an individual company at `/companies/{companyIdentifier}`. The service preserves this public behavior when security is enabled elsewhere in the deployment.

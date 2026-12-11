@@ -1,0 +1,51 @@
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin123
+      POSTGRES_DB: basyxTestDB
+    ports:
+      - "127.0.0.1:${RLS_PV_IT_DB_PORT:-15432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d basyxTestDB"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+  configuration:
+    build:
+      context: ../..
+      dockerfile: cmd/basyxconfigurationservice/Dockerfile
+    environment:
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin123
+      POSTGRES_DBNAME: basyxTestDB
+    depends_on:
+      db:
+        condition: service_healthy
+  seed:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: fixture
+    entrypoint: ["psql", "-h", "db", "-U", "admin", "-d", "basyxTestDB", "-v", "ON_ERROR_STOP=1", "-f", "/fixture.sql"]
+    environment:
+      PGPASSWORD: admin123
+    depends_on:
+      configuration:
+        condition: service_completed_successfully
+  keycloak:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: keycloak
+    profiles: ["demo"]
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_HOSTNAME: http://localhost:18080
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: demo-only
+    ports:
+      - "127.0.0.1:18080:8080"

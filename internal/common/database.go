@@ -44,7 +44,7 @@ import (
 )
 
 const (
-	CURRENT_DATABASE_VERSION = "v1.2.5"
+	CURRENT_DATABASE_VERSION = "v1.2.6"
 	cleanSchemaState         = "clean"
 )
 
@@ -160,6 +160,10 @@ func openPostgresForRole(
 	serviceName string,
 	role telemetry.DatabasePoolRole,
 ) (*sql.DB, error) {
+	return openServicePool(ctx, cfg, serviceName, role, nil)
+}
+
+func openServicePool(ctx context.Context, cfg PostgresConfig, serviceName string, role telemetry.DatabasePoolRole, binding *enforcementBinding) (*sql.DB, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("COMMON-OPENPOSTGRES-NOCONTEXT context is required")
 	}
@@ -171,7 +175,7 @@ func openPostgresForRole(
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("pgx", dsn)
+	db, err := openEnforcementConnection(ctx, dsn, binding)
 	if err != nil {
 		return nil, fmt.Errorf("COMMON-OPENPOSTGRES-OPEN failed to open PostgreSQL connection pool: %w", err)
 	}
@@ -209,16 +213,24 @@ func openPostgresForRole(
 // when postgres.reader is configured.
 func OpenPostgresPoolsWithSchemaValidation(
 	ctx context.Context,
-	cfg PostgresConfig,
+	cfg *Config,
 	serviceName string,
 	expectedVersion string,
 ) (*PostgresPools, error) {
-	writer, err := OpenPostgresWithSchemaValidation(ctx, cfg, serviceName, expectedVersion)
+	opener, err := authorizedPoolOpener(cfg, serviceName)
+	if err != nil {
+		return nil, err
+	}
+	writer, err := openValidatedWriter(ctx, cfg.Postgres, serviceName, expectedVersion, opener)
 	if err != nil {
 		return nil, fmt.Errorf("COMMON-OPENPOSTGRESPOOLS-WRITER writer connection failed: %w", err)
 	}
+	pools, err := attachPostgresReader(ctx, cfg.Postgres, serviceName, writer, opener)
+	if err != nil {
+		return nil, err
+	}
 	conditional.StartTombstoneCleanup(ctx, writer)
-	return attachPostgresReader(ctx, cfg, serviceName, writer, openPostgresForRole)
+	return pools, nil
 }
 
 func attachPostgresReader(
@@ -417,11 +429,19 @@ func validateSchemaVersionRow(row *sql.Row, trimmedExpected string) error {
 // through the same context-aware connection.
 func OpenPostgresWithSchemaValidation(
 	ctx context.Context,
-	cfg PostgresConfig,
+	cfg *Config,
 	serviceName string,
 	expectedVersion string,
 ) (*sql.DB, error) {
-	db, err := OpenPostgres(ctx, cfg, serviceName)
+	opener, err := authorizedPoolOpener(cfg, serviceName)
+	if err != nil {
+		return nil, err
+	}
+	return openValidatedWriter(ctx, cfg.Postgres, serviceName, expectedVersion, opener)
+}
+
+func openValidatedWriter(ctx context.Context, cfg PostgresConfig, serviceName, expectedVersion string, opener postgresPoolOpener) (*sql.DB, error) {
+	db, err := opener(ctx, cfg, serviceName, telemetry.DatabasePoolRoleWriter)
 	if err != nil {
 		return nil, err
 	}

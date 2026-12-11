@@ -1,0 +1,41 @@
+services:
+  db:
+    volumes:
+      - ./enforcement/initialize.sql:/docker-entrypoint-initdb.d/01-runtime.sql:ro
+  keycloak:
+    environment:
+      KC_DB_SCHEMA: keycloak
+  basyx_configuration:
+    build:
+      args:
+        BASYX_TEST_BUILD_TAGS: basyx_enforcement_rehearsal
+    environment:
+      RLS_PV_ENABLED: "true"
+      RLS_PV_MIGRATION_PATH: /etc/basyx/scope.json
+    volumes:
+      - ./enforcement/scope.json:/etc/basyx/scope.json:ro
+      - ${DPP_IT_SECURITY_ENV:-./security_env}:/security_env:ro
+  runtime-grants:
+    image: postgres:18
+    depends_on:
+      basyx_configuration:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: db
+      PGDATABASE: basyxDppSecurityIT
+      PGUSER: admin
+      PGPASSWORD: admin123
+    command: ["psql", "-X", "--set", "ON_ERROR_STOP=on", "-f", "/fixtures/permissions.sql"]
+    volumes:
+      - ./enforcement/permissions.sql:/fixtures/permissions.sql:ro
+  dpp-api:
+    build:
+      args:
+        BASYX_TEST_BUILD_TAGS: basyx_enforcement_rehearsal
+    environment:
+      POSTGRES_USER: dpp_runtime
+      POSTGRES_PASSWORD: dpp_runtime
+      RLS_PV_ENABLED: "true"
+    depends_on:
+      runtime-grants:
+        condition: service_completed_successfully

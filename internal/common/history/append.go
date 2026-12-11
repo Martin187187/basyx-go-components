@@ -507,10 +507,70 @@ func insertHistoryVersionTx(ctx context.Context, tx *sql.Tx, version historyVers
 	if err != nil {
 		return err
 	}
+	event, err := prepareHistoryEvent(ctx, version)
+	if err != nil {
+		return err
+	}
+	createdAt, updatedAt := administrationTimestamps(version.snapshot)
+	insertQuery, insertArgs, err := goqu.Insert(version.table).Rows(goqu.Record{
+		"identifier":                     version.identifier,
+		"change_type":                    version.changeType,
+		"deleted":                        version.deleted,
+		"valid_from":                     event.Timestamp,
+		"operation_time":                 event.Timestamp,
+		"administration_created_at_text": createdAt,
+		"administration_updated_at_text": updatedAt,
+		"administration_created_at":      nullableTimestamp(createdAt),
+		"administration_updated_at":      nullableTimestamp(updatedAt),
+		"payload_type":                   version.payload.payloadType,
+		"content_hash":                   event.ContentHash,
+		"payload_hash":                   version.payload.hash,
+		"previous_hash":                  version.previousHash,
+		"row_hash":                       event.RowHash,
+		"actor_subject":                  event.ActorSubject,
+		"actor_issuer":                   event.ActorIssuer,
+		"client_id":                      event.ClientID,
+		"authorization_result":           event.AuthorizationResult,
+		"policy_id":                      event.PolicyID,
+		"matched_rule_id":                event.MatchedRuleID,
+		"request_id":                     event.RequestID,
+		"correlation_id":                 event.CorrelationID,
+		"source_ip":                      nullableINET(event.SourceIP),
+		"user_agent":                     event.UserAgent,
+		"operation":                      event.Operation,
+		"endpoint":                       event.Endpoint,
+		"http_method":                    event.HTTPMethod,
+	}).Returning(goqu.C("history_id")).ToSQL()
+	if err != nil {
+		return common.NewInternalServerError("HISTORY-APPEND-BUILDINSERT " + err.Error())
+	}
+	var historyID int64
+	if err = tx.QueryRowContext(ctx, insertQuery, insertArgs...).Scan(&historyID); err != nil {
+		return common.NewInternalServerError("HISTORY-APPEND-EXECINSERT " + err.Error())
+	}
+	payloadRecord := goqu.Record{
+		"history_id": historyID,
+	}
+	if version.payload.payloadType == PayloadTypeSnapshot {
+		payloadRecord["snapshot"] = goqu.L("?::jsonb", string(version.payload.json))
+	} else {
+		payloadRecord["diff"] = goqu.L("?::jsonb", string(version.payload.json))
+	}
+	payloadQuery, payloadArgs, err := goqu.Insert(payloadTable).Rows(payloadRecord).ToSQL()
+	if err != nil {
+		return common.NewInternalServerError("HISTORY-APPEND-BUILDPAYLOADINSERT " + err.Error())
+	}
+	if _, err = tx.ExecContext(ctx, payloadQuery, payloadArgs...); err != nil {
+		return common.NewInternalServerError("HISTORY-APPEND-EXECPAYLOADINSERT " + err.Error())
+	}
+	return publishHistoryEventEvidenceTx(ctx, tx, version.cfg, version.table, historyID, event, version.payload, version.effectiveDiff, createdAt, updatedAt)
+}
+
+func prepareHistoryEvent(ctx context.Context, version historyVersionInsert) (ChangeEvent, error) {
 	now := databaseTimestamp(time.Now())
 	contentHash, err := CanonicalJSONHash(version.snapshot)
 	if err != nil {
-		return common.NewInternalServerError("HISTORY-APPEND-CONTENTHASH " + err.Error())
+		return ChangeEvent{}, common.NewInternalServerError("HISTORY-APPEND-CONTENTHASH " + err.Error())
 	}
 	audit := FromContext(ctx)
 	event := ChangeEvent{
@@ -540,62 +600,19 @@ func insertHistoryVersionTx(ctx context.Context, tx *sql.Tx, version historyVers
 	}
 	rowHash, err := ComputeHistoryRowHash(event)
 	if err != nil {
-		return common.NewInternalServerError("HISTORY-APPEND-ROWHASH " + err.Error())
+		return ChangeEvent{}, common.NewInternalServerError("HISTORY-APPEND-ROWHASH " + err.Error())
 	}
 	event.RowHash = rowHash
-	createdAt, updatedAt := administrationTimestamps(version.snapshot)
-	insertQuery, insertArgs, err := goqu.Insert(version.table).Rows(goqu.Record{
-		"identifier":                     version.identifier,
-		"change_type":                    version.changeType,
-		"deleted":                        version.deleted,
-		"valid_from":                     now,
-		"operation_time":                 now,
-		"administration_created_at_text": createdAt,
-		"administration_updated_at_text": updatedAt,
-		"administration_created_at":      nullableTimestamp(createdAt),
-		"administration_updated_at":      nullableTimestamp(updatedAt),
-		"payload_type":                   version.payload.payloadType,
-		"content_hash":                   contentHash,
-		"payload_hash":                   version.payload.hash,
-		"previous_hash":                  version.previousHash,
-		"row_hash":                       rowHash,
-		"actor_subject":                  audit.ActorSubject,
-		"actor_issuer":                   audit.ActorIssuer,
-		"client_id":                      audit.ClientID,
-		"authorization_result":           audit.AuthorizationResult,
-		"policy_id":                      audit.PolicyID,
-		"matched_rule_id":                audit.MatchedRuleID,
-		"request_id":                     audit.RequestID,
-		"correlation_id":                 audit.CorrelationID,
-		"source_ip":                      nullableINET(audit.SourceIP),
-		"user_agent":                     audit.UserAgent,
-		"operation":                      audit.Operation,
-		"endpoint":                       audit.Endpoint,
-		"http_method":                    audit.HTTPMethod,
-	}).Returning(goqu.C("history_id")).ToSQL()
+	return event, nil
+}
+
+// PrepareRecordedSubmodelSnapshot applies the current canonical history contract to a complete Submodel snapshot.
+func PrepareRecordedSubmodelSnapshot(ctx context.Context, identifier string, snapshot map[string]any, previousHash string) (ChangeEvent, error) {
+	payload, err := buildSnapshotPayload(snapshot)
 	if err != nil {
-		return common.NewInternalServerError("HISTORY-APPEND-BUILDINSERT " + err.Error())
+		return ChangeEvent{}, err
 	}
-	var historyID int64
-	if err = tx.QueryRowContext(ctx, insertQuery, insertArgs...).Scan(&historyID); err != nil {
-		return common.NewInternalServerError("HISTORY-APPEND-EXECINSERT " + err.Error())
-	}
-	payloadRecord := goqu.Record{
-		"history_id": historyID,
-	}
-	if version.payload.payloadType == PayloadTypeSnapshot {
-		payloadRecord["snapshot"] = goqu.L("?::jsonb", string(version.payload.json))
-	} else {
-		payloadRecord["diff"] = goqu.L("?::jsonb", string(version.payload.json))
-	}
-	payloadQuery, payloadArgs, err := goqu.Insert(payloadTable).Rows(payloadRecord).ToSQL()
-	if err != nil {
-		return common.NewInternalServerError("HISTORY-APPEND-BUILDPAYLOADINSERT " + err.Error())
-	}
-	if _, err = tx.ExecContext(ctx, payloadQuery, payloadArgs...); err != nil {
-		return common.NewInternalServerError("HISTORY-APPEND-EXECPAYLOADINSERT " + err.Error())
-	}
-	return publishHistoryEventEvidenceTx(ctx, tx, version.cfg, version.table, historyID, event, version.payload, version.effectiveDiff, createdAt, updatedAt)
+	return prepareHistoryEvent(ctx, historyVersionInsert{table: TableSubmodel, identifier: identifier, changeType: ChangeUpdated, snapshot: snapshot, payload: payload, previousHash: previousHash})
 }
 
 func lockIdentifierTx(ctx context.Context, tx *sql.Tx, table string, identifier string) error {

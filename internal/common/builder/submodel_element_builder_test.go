@@ -89,3 +89,23 @@ func TestBuildBlobAllowsOmittedValue(t *testing.T) {
 	require.Equal(t, "text/plain", *blob.ContentType())
 	require.Nil(t, blob.Value())
 }
+
+func TestBuildProjectedPropertyMatchesJSONRow(t *testing.T) {
+	t.Parallel()
+	value := "007"
+	for _, scalar := range []*string{nil, &value} {
+		for _, ref := range []json.RawMessage{json.RawMessage(`[]`), json.RawMessage(`{"type":"ExternalReference","keys":[{"type":"GlobalReference","value":"urn:a"}]}`)} {
+			typed := &model.PropertyValueRow{Value: scalar, ValueType: int64(types.DataTypeDefXSDString), ValueID: ref, ValueIDReferred: json.RawMessage(`[]`)}
+			raw, err := json.Marshal(typed)
+			require.NoError(t, err)
+			legacy := json.RawMessage(raw)
+			row := model.SubmodelElementRow{ModelType: int64(types.ModelTypeProperty), Value: &legacy}
+			want, _, err := BuildSubmodelElement(row)
+			require.NoError(t, err)
+			row.Value, row.PropertyValue = nil, typed
+			got, _, err := BuildSubmodelElement(row)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+	}
+}

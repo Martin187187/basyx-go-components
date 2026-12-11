@@ -71,11 +71,15 @@ type policyEvent struct {
 // changes are published from committed activations, while explicit reload
 // failures clear the cache so middleware fails closed.
 type Repository struct {
-	db           *sql.DB
-	serviceScope string
-	apiRouter    *chi.Mux
-	basePath     string
-	activeModel  atomic.Value
+	auth.FiniteIdentifierRoutes
+	limitedManagement bool
+	adminBinder       PolicyAdministrationBinder
+	db                *sql.DB
+	serviceScope      string
+	apiRouter         *chi.Mux
+	basePath          string
+	activeModel       atomic.Pointer[cachedPolicy]
+	checkRevision     bool
 }
 
 // NewRepository creates a service-local PostgreSQL ABAC policy repository.
@@ -121,11 +125,10 @@ func (r *Repository) ActiveAccessModel() *auth.AccessModel {
 		return nil
 	}
 	value := r.activeModel.Load()
-	if value == nil {
+	if value == nil || (r.checkRevision && time.Since(value.checked) >= policyMaxAge) {
 		return nil
 	}
-	model, _ := value.(*auth.AccessModel)
-	return model
+	return value.model
 }
 
 // RefreshActiveModel reloads the active materialized policy from PostgreSQL.
@@ -135,27 +138,45 @@ func (r *Repository) ActiveAccessModel() *auth.AccessModel {
 // error when no active policy exists so callers can fail closed during startup.
 // If the reload fails, any previously cached model is cleared before returning.
 func (r *Repository) RefreshActiveModel(ctx context.Context) error {
-	active, err := r.loadActivePolicy(ctx, r.db)
+	observed := time.Now()
+	active, err := r.activePolicySnapshot(ctx)
 	if err != nil {
-		r.clearActiveModel()
+		r.publishSnapshot(&cachedPolicy{checked: observed})
 		return err
 	}
 	r.publishActivePolicy(active)
 	return nil
 }
 
+func (r *Repository) activePolicySnapshot(ctx context.Context) (activePolicy, error) {
+	if !r.checkRevision {
+		return r.loadActivePolicy(ctx, r.db)
+	}
+	var active activePolicy
+	err := common.ExecuteInReadTransaction(ctx, r.db, "ABACPOLICY-SNAPSHOT-BEGIN", "ABACPOLICY-SNAPSHOT-COMMIT", func(tx *sql.Tx) error {
+		var loadErr error
+		active, loadErr = r.loadActivePolicy(ctx, tx)
+		return loadErr
+	})
+	return active, err
+}
+
 func (r *Repository) publishActivePolicy(active activePolicy) {
 	if r == nil {
 		return
 	}
-	r.activeModel.Store(active.model)
+	checked := active.observed
+	if checked.IsZero() {
+		checked = time.Now()
+	}
+	r.publishSnapshot(&cachedPolicy{versionID: active.version.VersionID, model: active.model, checked: checked})
 }
 
 func (r *Repository) clearActiveModel() {
 	if r == nil {
 		return
 	}
-	r.activeModel.Store((*auth.AccessModel)(nil))
+	r.publishSnapshot(&cachedPolicy{checked: time.Now()})
 }
 
 // HasActivePolicy reports whether this service scope has an active DB policy.
@@ -175,6 +196,10 @@ func (r *Repository) HasActivePolicy(ctx context.Context) (bool, error) {
 // policy already matches the canonical configured hash or legacy raw file hash,
 // the existing version is reused and only a reuse event is recorded.
 func (r *Repository) ImportStartupPolicy(ctx context.Context, raw []byte, sourceRef string) (*PolicyVersion, error) {
+	return r.importStartupPolicy(ctx, raw, sourceRef, false)
+}
+
+func (r *Repository) importStartupPolicy(ctx context.Context, raw []byte, sourceRef string, onlyIfMissing bool) (*PolicyVersion, error) {
 	materialized, err := auth.MaterializeABACPolicy(raw, r.apiRouter, r.basePath)
 	if err != nil {
 		return nil, common.NewErrBadRequest("ABACPOLICY-STARTUP-MATERIALIZE " + err.Error())
@@ -184,8 +209,18 @@ func (r *Repository) ImportStartupPolicy(ctx context.Context, raw []byte, source
 	var activated PolicyVersion
 	var activatedPolicy activePolicy
 	err = common.ExecuteInTransaction(r.db, "ABACPOLICY-STARTUP-BEGINTX", "ABACPOLICY-STARTUP-COMMIT", func(tx *sql.Tx) error {
+		if r.checkRevision {
+			if err := r.lockStartupImport(ctx, tx); err != nil {
+				return err
+			}
+		}
 		active, found, activeErr := r.loadActivePolicyVersion(ctx, tx)
 		if activeErr != nil {
+			return activeErr
+		}
+		if r.checkRevision && onlyIfMissing && found {
+			activated = active
+			activatedPolicy, activeErr = r.loadActivePolicy(ctx, tx)
 			return activeErr
 		}
 		if found && sameStartupPolicy(active, materialized) {
@@ -211,6 +246,9 @@ func (r *Repository) ImportStartupPolicy(ctx context.Context, raw []byte, source
 				Actor: actor,
 			})
 		}
+		if ownerErr := r.checkStartupFileOwner(ctx, tx); ownerErr != nil {
+			return ownerErr
+		}
 		version, createErr := r.createPolicyVersionTx(ctx, tx, materialized, StatusStaged, SourceTypeFile, sourceRef, actor)
 		if createErr != nil {
 			return createErr
@@ -234,6 +272,12 @@ func (r *Repository) ImportPolicy(ctx context.Context, raw []byte, sourceRef str
 	materialized, err := auth.MaterializeABACPolicy(raw, r.apiRouter, r.basePath)
 	if err != nil {
 		return nil, common.NewErrBadRequest("ABACPOLICY-IMPORT-MATERIALIZE " + err.Error())
+	}
+	if r.limitedManagement {
+		if len(materialized.Rules) == 0 {
+			return nil, common.NewErrBadRequest("ABACPOLICY-RULES-EMPTY policy must contain at least one rule")
+		}
+		return r.importBoundDraft(ctx, materialized, sourceRef, false)
 	}
 	actor := actorFromContext(ctx, "ImportPolicy", managementBasePath)
 	var version PolicyVersion
@@ -259,6 +303,9 @@ func (r *Repository) ImportPolicyAndActivate(ctx context.Context, raw []byte, so
 	if err != nil {
 		return nil, common.NewErrBadRequest("ABACPOLICY-IMPORTACTIVATE-MATERIALIZE " + err.Error())
 	}
+	if r.limitedManagement {
+		return r.importBoundDraft(ctx, materialized, sourceRef, true)
+	}
 	actor := actorFromContext(ctx, "ImportPolicyAndActivate", managementBasePath)
 	var activated PolicyVersion
 	var activatedPolicy activePolicy
@@ -283,6 +330,9 @@ func (r *Repository) ImportPolicyAndActivate(ctx context.Context, raw []byte, so
 // Results are ordered newest first and include configured and materialized JSON
 // so the protected management API can present a complete administrative view.
 func (r *Repository) ListPolicyVersions(ctx context.Context) ([]PolicyVersion, error) {
+	if r.limitedManagement {
+		return r.boundVersions(ctx, 0)
+	}
 	query, args, err := goqu.From(tablePolicyVersions).
 		Select(policyVersionColumns()...).
 		Where(goqu.C("service_scope").Eq(r.serviceScope)).
@@ -295,6 +345,10 @@ func (r *Repository) ListPolicyVersions(ctx context.Context) ([]PolicyVersion, e
 	if err != nil {
 		return nil, common.NewInternalServerError("ABACPOLICY-LIST-QUERY " + err.Error())
 	}
+	return collectPolicyVersions(rows)
+}
+
+func collectPolicyVersions(rows *sql.Rows) ([]PolicyVersion, error) {
 	defer func() {
 		_ = rows.Close()
 	}()
@@ -306,7 +360,7 @@ func (r *Repository) ListPolicyVersions(ctx context.Context) ([]PolicyVersion, e
 		}
 		versions = append(versions, version)
 	}
-	if err = rows.Err(); err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, common.NewInternalServerError("ABACPOLICY-LIST-ROWS " + err.Error())
 	}
 	return versions, nil
@@ -317,6 +371,9 @@ func (r *Repository) ListPolicyVersions(ctx context.Context) ([]PolicyVersion, e
 // The lookup is scoped to the repository service scope. Active, superseded,
 // staged, and rejected versions are all inspectable through this method.
 func (r *Repository) GetPolicyVersion(ctx context.Context, versionID int64) (PolicyVersion, error) {
+	if r.limitedManagement {
+		return r.boundVersion(ctx, versionID)
+	}
 	return r.loadPolicyVersion(ctx, r.db, versionID)
 }
 
@@ -327,6 +384,9 @@ func (r *Repository) GetPolicyVersion(ctx context.Context, versionID int64) (Pol
 // version is reported as service unavailable because ABAC-enabled services fail
 // closed without one.
 func (r *Repository) GetActivePolicyVersion(ctx context.Context) (PolicyVersion, error) {
+	if r.limitedManagement {
+		return r.boundVersion(ctx, 0)
+	}
 	return r.loadRequiredActivePolicyVersion(ctx, r.db)
 }
 
@@ -335,6 +395,9 @@ func (r *Repository) GetActivePolicyVersion(ctx context.Context) (PolicyVersion,
 // The stable 1-based rule order is security relevant because it participates in
 // matched_rule_id generation and is preserved by the evaluator.
 func (r *Repository) ListRules(ctx context.Context, versionID int64) ([]PolicyRule, error) {
+	if r.limitedManagement {
+		return r.listBoundRules(ctx, versionID)
+	}
 	return r.loadPolicyRules(ctx, r.db, versionID)
 }
 
@@ -343,6 +406,9 @@ func (r *Repository) ListRules(ctx context.Context, versionID int64) ([]PolicyRu
 // Rules are returned in configured order and are suitable for administrative
 // inspection of the currently effective evaluator inputs.
 func (r *Repository) ListActiveRules(ctx context.Context) ([]PolicyRule, error) {
+	if r.limitedManagement {
+		return r.listBoundRules(ctx, 0)
+	}
 	version, err := r.loadRequiredActivePolicyVersion(ctx, r.db)
 	if err != nil {
 		return nil, err
@@ -408,6 +474,7 @@ func (r *Repository) resolvePolicyVersionID(ctx context.Context, queryer dbQuery
 }
 
 func (r *Repository) loadActivePolicy(ctx context.Context, queryer dbQueryer) (activePolicy, error) {
+	observed := time.Now()
 	version, err := r.loadRequiredActivePolicyVersion(ctx, queryer)
 	if err != nil {
 		return activePolicy{}, err
@@ -420,7 +487,7 @@ func (r *Repository) loadActivePolicy(ctx context.Context, queryer dbQueryer) (a
 	if err != nil {
 		return activePolicy{}, common.NewInternalServerError("ABACPOLICY-ACTIVE-BUILDMODEL " + err.Error())
 	}
-	return activePolicy{version: version, rules: rules, model: model}, nil
+	return activePolicy{version: version, rules: rules, model: model, observed: observed}, nil
 }
 
 func (r *Repository) accessModelFromPolicyRules(policyID string, rules []PolicyRule) (*auth.AccessModel, error) {
@@ -495,6 +562,10 @@ func (r *Repository) loadPolicyRules(ctx context.Context, queryer dbQueryer, ver
 	if err != nil {
 		return nil, common.NewInternalServerError("ABACPOLICY-RULES-QUERY " + err.Error())
 	}
+	return collectPolicyRules(rows)
+}
+
+func collectPolicyRules(rows *sql.Rows) ([]PolicyRule, error) {
 	defer func() {
 		_ = rows.Close()
 	}()
@@ -506,7 +577,7 @@ func (r *Repository) loadPolicyRules(ctx context.Context, queryer dbQueryer, ver
 		}
 		rules = append(rules, rule)
 	}
-	if err = rows.Err(); err != nil {
+	if err := rows.Err(); err != nil {
 		return nil, common.NewInternalServerError("ABACPOLICY-RULES-ROWS " + err.Error())
 	}
 	return rules, nil

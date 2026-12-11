@@ -442,19 +442,20 @@ func insertSubmodelElements(requestCtx *context.Context, executeBatch func(*sql.
 		return nil, err
 	}
 
-	payloadErr := insertPayloadAndSemanticReferences(batch, dialect, nodes, jsonLib)
+	valueOwner := batchValueOwner(requestCtx, submodelDatabaseID)
+	payloadErr := insertPayloadAndSemanticReferences(batch, dialect, nodes, jsonLib, valueOwner)
 	if payloadErr != nil {
 		err = payloadErr
 		return nil, err
 	}
 
-	typeRowsErr := insertTypeSpecificRows(localTx, batch, dialect, nodes)
+	typeRowsErr := insertTypeSpecificRows(localTx, batch, dialect, nodes, valueOwner)
 	if typeRowsErr != nil {
 		err = typeRowsErr
 		return nil, err
 	}
 
-	mlpErr := insertMultiLanguagePropertyValues(batch, dialect, nodes)
+	mlpErr := insertMultiLanguagePropertyValues(batch, dialect, nodes, valueOwner)
 	if mlpErr != nil {
 		err = mlpErr
 		return nil, err

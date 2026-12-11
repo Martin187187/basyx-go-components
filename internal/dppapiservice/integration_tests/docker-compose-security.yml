@@ -43,6 +43,7 @@ services:
   keycloak:
     image: keycloak/keycloak:26.7.4
     environment:
+      JAVA_OPTS_KC_HEAP: -Xms64m -Xmx512m
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://db:5432/basyxDppSecurityIT
       KC_DB_USERNAME: admin

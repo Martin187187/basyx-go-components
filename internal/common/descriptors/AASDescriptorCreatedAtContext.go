@@ -26,10 +26,14 @@
 
 package descriptors
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type includeAASDescriptorCreatedAtKey struct{}
 type allowAASDescriptorCreatedAtOverrideKey struct{}
+type aasDescriptorCreatedAfterKey struct{}
 
 // WithIncludeAASDescriptorCreatedAt marks a request so persistence includes
 // created_at for AAS descriptor read operations.
@@ -41,6 +45,20 @@ func WithIncludeAASDescriptorCreatedAt(ctx context.Context) context.Context {
 func IncludeAASDescriptorCreatedAt(ctx context.Context) bool {
 	v, _ := ctx.Value(includeAASDescriptorCreatedAtKey{}).(bool)
 	return v
+}
+
+// WithAASDescriptorCreatedAfter binds the inclusive DTR collection cutoff.
+func WithAASDescriptorCreatedAfter(ctx context.Context, cutoff time.Time) context.Context {
+	return context.WithValue(ctx, aasDescriptorCreatedAfterKey{}, cutoff)
+}
+
+// AASDescriptorCreatedAfter returns the DTR cutoff selected by the request parser.
+func AASDescriptorCreatedAfter(ctx context.Context) *time.Time {
+	cutoff, ok := ctx.Value(aasDescriptorCreatedAfterKey{}).(time.Time)
+	if !ok {
+		return nil
+	}
+	return &cutoff
 }
 
 // WithAllowAASDescriptorCreatedAtOverride marks a request so persistence may

@@ -28,8 +28,11 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -66,6 +69,19 @@ func OwnerKeyFromClaims(claims Claims) string {
 	}
 
 	return strings.Join(parts, "|")
+}
+
+// ScopedJobOwnerKey encodes a claim tuple without sharing its identifiers with the queue table.
+func ScopedJobOwnerKey(claims Claims) string {
+	var parts strings.Builder
+	for _, name := range ownerClaimKeys {
+		value, _ := claims[name].(string)
+		parts.WriteString(strconv.Itoa(len(value)))
+		parts.WriteByte(':')
+		parts.WriteString(value)
+	}
+	digest := sha256.Sum256([]byte(parts.String()))
+	return hex.EncodeToString(digest[:])
 }
 
 func stringifyOwnerClaim(value any) string {

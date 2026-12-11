@@ -28,6 +28,7 @@ package conditional
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -128,12 +129,39 @@ func upsertRevisions(ctx context.Context, tx *sql.Tx, refs []ResourceRef, into m
 
 func readRevisions(ctx context.Context, q Queryer, refs []ResourceRef) (map[ResourceRef]int64, error) {
 	revisions := make(map[ResourceRef]int64, len(refs))
-	for _, ref := range sortedRefs(refs) {
-		revision, err := readRevision(ctx, q, ref)
-		if err != nil {
-			return nil, err
+	if len(refs) == 0 {
+		return revisions, nil
+	}
+	payload, err := json.Marshal(refs)
+	if err != nil {
+		return nil, fmt.Errorf("COMMON-CONDREQ-READREVISIONS-ENCODE: %w", err)
+	}
+	requested := goqu.L(`jsonb_to_recordset(?::jsonb) AS requested("Kind" text, "Identifier" text)`, string(payload))
+	query, args, err := dialect.From(requested).
+		LeftJoin(goqu.T(revisionTable).As("r"), goqu.On(
+			goqu.I("r.kind").Eq(goqu.I("requested.Kind")),
+			goqu.I("r.identifier").Eq(goqu.I("requested.Identifier")),
+		)).
+		Select(goqu.I("requested.Kind"), goqu.I("requested.Identifier"), goqu.COALESCE(goqu.I("r.revision"), 0)).
+		Prepared(true).ToSQL()
+	if err != nil {
+		return nil, fmt.Errorf("COMMON-CONDREQ-READREVISIONS-BUILD: %w", err)
+	}
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("COMMON-CONDREQ-READREVISIONS-QUERY: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var ref ResourceRef
+		var revision int64
+		if err = rows.Scan(&ref.Kind, &ref.Identifier, &revision); err != nil {
+			return nil, fmt.Errorf("COMMON-CONDREQ-READREVISIONS-SCAN: %w", err)
 		}
 		revisions[ref] = revision
+	}
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("COMMON-CONDREQ-READREVISIONS-ROWS: %w", err)
 	}
 	return revisions, nil
 }

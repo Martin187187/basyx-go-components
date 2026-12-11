@@ -1,0 +1,164 @@
+{
+  "revision": "7218c71854be6ce18b5178b83c9ea4a82e460c82",
+  "policies": {
+    "cmd/aasregistryservice/config/access_rules/access-rules.json": {
+      "sha256": "300d764166481134c86762b03b3aa2e45ac3ead9c2f25dc80793f81d4710ec85",
+      "requireActivation": true
+    },
+    "cmd/aasrepositoryservice/config/access_rules/access-rules.json": {
+      "sha256": "a541197acfd1468e97f4a57e1e185fd118efb9eea20efd92462c7b8448bc10dc",
+      "requireActivation": true
+    },
+    "cmd/digitaltwinregistryservice/config/access_rules/access-rules.json": {
+      "sha256": "690e05ed8b1a19fdd93c2ded0f3cb55162b343310b2896a6aa173d73710bf600",
+      "requireActivation": true
+    },
+    "cmd/discoveryservice/config/access_rules/access-rules.json": {
+      "sha256": "97f63113cce5f6709188f3f34a1ea139edec70bd8c809ec6f9ae72a1bb0ad85e",
+      "requireActivation": true
+    },
+    "cmd/submodelregistryservice/config/access_rules/access-rules.json": {
+      "sha256": "6eb520955d41cdab98ccfa6942c1c16f099eeb36190f72ee9ab4b3d131b6b81a",
+      "requireActivation": true
+    },
+    "cmd/submodelrepositoryservice/config/access_rules/access-rules.json": {
+      "sha256": "a3de3b1aae0259ee6299bab7c270768a1ae1cc737978739e0cbc09c15cc9615f",
+      "requireActivation": true
+    },
+    "examples/BaSyxDPPAPIExample/security_env/access-rules.json": {
+      "sha256": "9c6025fa37d62da3b8dacbda3647d2546b809afdc2e89fc1f7ed8b0b9c0848c6",
+      "requireActivation": true
+    },
+    "examples/BaSyxDigitalTwinRegistryExample/security_env/access-rules.json": {
+      "sha256": "0d893438704a4ebb93fd947447a5e8c7cf9d816dc816e3a1d8d012f67fd576e7",
+      "requireActivation": true
+    },
+    "examples/BaSyxEntraIDExample/security_env/access-rules.json": {
+      "sha256": "4d115aff2d4dc643fb60b2ca4b6879ffeb5a99b37e3c8544df05f382d15a42ec",
+      "requireActivation": true
+    },
+    "examples/BaSyxHistoryAuditGuardedExample/security_env/access-rules.json": {
+      "sha256": "c2cbeb1770654abcdd81983c88e6fd53756965b2142dd9e6cf25aa36057a8fd0",
+      "requireActivation": true
+    },
+    "examples/BaSyxMCPExample/secured/security/access-rules.json": {
+      "sha256": "3ca952b11b81c513bb858007349ae2e5d9c62b961fe3201c4b99211f169c9978",
+      "requireActivation": true
+    },
+    "examples/BaSyxOryHydraExample/security_env/access-rules.json": {
+      "sha256": "bde9b071d6927d7130c92a5dd655f9721f51cadf08faab18f016620416c351c3",
+      "requireActivation": true
+    },
+    "examples/BaSyxReBACExample/security_env/access-rules.json": {
+      "sha256": "194a32e8cdad9bc231850761c8addcdfeb3414388b27c7d9cfb04cf5a658ef16",
+      "requireActivation": true
+    },
+    "examples/BaSyxSecuredExample/security_env/access-rules.json": {
+      "sha256": "9098f362ac47f3206fb5c763a9dbb4e855b8595583043b4101199876dafc3fed",
+      "requireActivation": true
+    },
+    "examples/CatenaXample/security/dtr/access-rules.json": {
+      "sha256": "98c43b7e1d0fe5760e218461c6abad83bf608963b745ac665b272aeadf4de444",
+      "requireActivation": true
+    },
+    "examples/CatenaXample/security/smrepo/access-rules.json": {
+      "sha256": "9a2497b136b4879c1dfd58c579aadb024948388acda7d67ef87c0c0e3021c7b4",
+      "requireActivation": true,
+      "archivedSource": "original-policies/CatenaXample.json",
+      "currentSHA256": "4f06fc59a48b50e12c9de4667597a8b3de6709a53a354e1217b707c93ecb2290"
+    },
+    "internal/aasenvironment/security_tests/security_env/access-rules.json": {
+      "sha256": "653f0563ad9d75ea687c407d2a8c71d777d4274c87829ecbf19d6d8ae99818f2",
+      "requireActivation": true
+    },
+    "internal/aasregistry/query_integration_tests/security_env/access-rules.json": {
+      "sha256": "0909c749772faac3977e7b7707c82103386678ad746e528b6988b7a1a9e7865b",
+      "requireActivation": true
+    },
+    "internal/aasregistry/security_filter_tests/security_env/access-rules.json": {
+      "sha256": "05564c9eb3ad945c592ee2b63d7bb83cbc2af5d5bc4737835363e1873b727c82",
+      "requireActivation": true
+    },
+    "internal/aasregistry/security_index_tests/security_env/access-rules.json": {
+      "sha256": "1842444fc00fac2d8912f252d533e2a0d6bdf754872995c98e1e2fd328bb845a",
+      "requireActivation": true
+    },
+    "internal/aasregistry/security_match_tests/security_env/access-rules.json": {
+      "sha256": "dda03034a000d048ff031c2000df9b1d0f2c0ce92dac52e69cf24c1d854b0919",
+      "requireActivation": true
+    },
+    "internal/aasregistry/security_operator_tests/security_env/access-rules.json": {
+      "sha256": "f51d9354c1955a70daa521def1f5f350e6853090276a39508d43e990cdcd0e7a",
+      "requireActivation": true
+    },
+    "internal/aasregistry/security_tests/security_env/access-rules.json": {
+      "sha256": "b4b23d8f767392194b8804726472af8f31ac03aa8da31efa2f6247d07a74ae20",
+      "requireActivation": true
+    },
+    "internal/aasrepository/security_tests/security_env/access-rules.json": {
+      "sha256": "e75f7c393cf8fe91014a6bbda63f84af15864ccd8fd6a5aa4de085a905baad8d",
+      "requireActivation": true
+    },
+    "internal/aasxfileserver/integration_tests/security_env/access-rules.json": {
+      "sha256": "a0a0487f30e8a17ac7950eb5114f220e0a8ae4cd1024b3ad6ed614aa9c081c48",
+      "requireActivation": true
+    },
+    "internal/common/security/rebac/integration_tests/security_env/access-rules.json": {
+      "sha256": "b5a7401a1d184f7b9a296b6899d1da0390dc60bfbf4d0324c4e965e28720732b",
+      "requireActivation": true
+    },
+    "internal/conceptdescriptionrepository/security_tests/security_env/access-rules.json": {
+      "sha256": "cf1456cab2274d7628ec2b23d1a112b15e2c1587b0dd100d363d825f2428b8be",
+      "requireActivation": true
+    },
+    "internal/digitaltwinregistry/integration_tests/docker_compose/security_env/access-rules.json": {
+      "sha256": "282c6f870afe1c64530e269722bf22dce7d1bd1aa1bb5f90d17649b0f3bef6d4",
+      "requireActivation": true
+    },
+    "internal/digitaltwinregistry/security_tests/docker_compose/security_env/access-rules.json": {
+      "sha256": "6bc2ac6226a060c7e3e88ab4328b9ac701b5e8dc9b5ab0f96e7e27b32973803d",
+      "requireActivation": true
+    },
+    "internal/digitaltwinregistry/tractus-x-integrationtests/docker_compose/security_env/access-rules.json": {
+      "sha256": "14fe77f5a0d128b129be78f466fd2ce9431faa9c4f6bcc7dba594a5711cec1e1",
+      "requireActivation": true
+    },
+    "internal/discoveryservice/security_tests/security_env/access-rules.json": {
+      "sha256": "ab1859b520f0baf1ea130fe5cae8f43dd4e96df802a1e339bca733645f8efb79",
+      "requireActivation": true
+    },
+    "internal/dppapiservice/integration_tests/security_env/access-rules.json": {
+      "sha256": "a29046b9dbba898624b6b491f11f6eabb2d01f6116e60c638928431bd85054ed",
+      "requireActivation": true
+    },
+    "internal/mcp/integration_tests/docker_compose/security_env/access-rules.json": {
+      "sha256": "3ca952b11b81c513bb858007349ae2e5d9c62b961fe3201c4b99211f169c9978",
+      "requireActivation": true
+    },
+    "internal/smregistry/security_tests/security_env/access-rules.json": {
+      "sha256": "7be24c9e6e4034f98a5c7132739462dad7e93ef13eb1be8798781ef29624a6b0",
+      "requireActivation": true
+    },
+    "internal/submodelrepository/integration_tests/element_access_filtering/security_env/access-rules.json": {
+      "sha256": "c7bcbbe65ab096f902eab020880e8cda82c2067a76c4bb5007620d20559d5d6f",
+      "requireActivation": true
+    },
+    "internal/submodelrepository/query_integration_tests/security_env/access-rules.json": {
+      "sha256": "43366e836a189a61d8bdae6448bc5550e56667e760527a4eeb5ec3050a36174b",
+      "requireActivation": true,
+      "archivedSource": "original-policies/query_integration_tests.json",
+      "currentSHA256": "d3fcd6e75e75ee2596bbcc0e8b1ecaffc642f718167f496f6611a849aeb8124c"
+    },
+    "internal/submodelrepository/security_filter_tests/security_env/access-rules.json": {
+      "sha256": "a7083862b61c5285713bed70c9ac4e36c9515bb9bde1dbf514a5766ced423b47",
+      "requireActivation": true,
+      "archivedSource": "original-policies/security_filter_tests.json",
+      "currentSHA256": "625d9bf213e5c51bfd4b70fd78bb7b918d07d03461c0d67f83f12f8e3171caff"
+    },
+    "internal/submodelrepository/security_tests/security_env/access-rules.json": {
+      "sha256": "dcd0eaf845497b108ba07ea0b4cfa21c23cedcf491980f5cebc00d6b25bb6544",
+      "requireActivation": true
+    }
+  },
+  "currentRevision": "df048bd5fbf7b0d4e1935c863001de9d3057b565"
+}

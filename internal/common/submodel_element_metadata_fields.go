@@ -25,7 +25,11 @@
 
 package common
 
-import "github.com/FriedJannik/aas-go-sdk/stringification"
+import (
+	"github.com/FriedJannik/aas-go-sdk/jsonization"
+	"github.com/FriedJannik/aas-go-sdk/stringification"
+	"github.com/FriedJannik/aas-go-sdk/types"
+)
 
 type submodelElementMetadataFieldValidator func(raw any, field string) error
 
@@ -93,4 +97,26 @@ func enumFieldValidator[T any](fromString func(string) (T, bool)) submodelElemen
 		_, err := parseEnumField(raw, field, fromString)
 		return err
 	}
+}
+
+// ElementMetadataConversionError identifies a serialization failure after a successful database read.
+type ElementMetadataConversionError struct{ Err error }
+
+func (e *ElementMetadataConversionError) Error() string { return e.Err.Error() }
+func (e *ElementMetadataConversionError) Unwrap() error { return e.Err }
+
+// SubmodelElementMetadata serializes the standard metadata representation of an SDK element.
+func SubmodelElementMetadata(element types.ISubmodelElement) (map[string]any, error) {
+	jsonElement, err := jsonization.ToJsonable(element)
+	if err != nil {
+		return nil, &ElementMetadataConversionError{Err: err}
+	}
+
+	modelType, _ := jsonElement["modelType"].(string)
+	for field := range jsonElement {
+		if !IsSubmodelElementMetadataField(modelType, field) {
+			delete(jsonElement, field)
+		}
+	}
+	return jsonElement, nil
 }

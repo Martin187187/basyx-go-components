@@ -42,6 +42,7 @@ import (
 // (ARM) used by the ABAC engine. It holds the generated schema and provides
 // evaluation helpers.
 type AccessModel struct {
+	finiteRules       finiteRuleIndex
 	gen               grammar.AccessRuleModelSchemaJSON
 	apiRouter         *api.Mux
 	rules             []materializedRule
@@ -55,6 +56,7 @@ type materializedRule struct {
 	acl        grammar.ACL
 	attrs      []grammar.AttributeItem
 	objs       []grammar.ObjectItem
+	routes     compiledRuleObjects
 	lexpr      *grammar.LogicalExpression
 	filterList []grammar.AccessPermissionRuleFILTER
 }
@@ -189,10 +191,10 @@ type AuthorizationEvaluation struct {
 
 // AuthorizeWithFilter evaluates the request against the model rules in order.
 // It returns whether access is allowed, a human-readable reason, and an optional
-// QueryFilter for controllers to enforce (e.g., tenant scoping, redactions).
-// It is important that this function does not throw errors. It either gives access or no access.
+// QueryFilter for controllers to enforce.
 //
-//nolint:revive // i will refactor this function at some point
+// Deprecated: Use AuthorizeWithFilterWithOptions and grammar.DefaultSimplifyOptions
+// to obtain the same decision with policy and matched-rule attribution.
 func (m *AccessModel) AuthorizeWithFilter(in EvalInput) (bool, DecisionCode, *QueryFilter) {
 	result := m.AuthorizeWithFilterWithOptions(in, grammar.DefaultSimplifyOptions())
 	return result.Allowed, result.Reason, result.QueryFilter
@@ -225,8 +227,6 @@ func (m *AccessModel) AuthorizeWithFilter(in EvalInput) (bool, DecisionCode, *Qu
 //			MatchedRuleID: result.MatchedRuleID,
 //		})
 //	}
-//
-// nolint:revive // This function is the heart of ABAC and is complicated. Sorry cognitive-complexity!
 func (m *AccessModel) AuthorizeWithFilterWithOptions(in EvalInput, opts grammar.SimplifyOptions) AuthorizationEvaluation {
 	rightAlternatives, mapped, routeFound := m.mapMethodAndPathToRights(in)
 	if !routeFound {
@@ -236,177 +236,42 @@ func (m *AccessModel) AuthorizeWithFilterWithOptions(in EvalInput, opts grammar.
 		return AuthorizationEvaluation{Reason: DecisionNoMatch}
 	}
 	globals := globalAttributesForEvaluation(in.Globals, in.Claims, time.Now())
-	resolver := func(attr grammar.AttributeValue) any {
-		return resolveAttributeValue(attr, in.Claims, globals)
+	evaluation := ruleEvaluation{
+		resolve: func(attribute grammar.AttributeValue) any {
+			return resolveAttributeValue(attribute, in.Claims, globals)
+		},
+		options:     opts,
+		omitFilters: in.omitResponseFilters || operationOmitsResponseFilters(in.Method, m.basePath, routePath(in)),
 	}
-
-	var ruleExprs []QueryFilter
-	var grantAlternatives []CompiledGrantAlternative
-	allFragments := make(map[grammar.FragmentStringPattern]struct{})
-	matchedRuleIDs := make([]string, 0, len(m.rules))
-	relevantRights := collectRelevantRights(rightAlternatives)
-	ruleExprsByRight := make(map[grammar.RightsEnum][]grammar.LogicalExpression, len(relevantRights))
-	formulaResource := superpathFormulaResource(in, m.basePath)
-	omitResponseFilters := in.omitResponseFilters || operationOmitsResponseFilters(in.Method, m.basePath, routePath(in))
-
-	for _, r := range m.rules {
-		acl, attrs, objs, lexpr := r.acl, r.attrs, r.objs, r.lexpr
-		// Gate 0: check disabled
-		if acl.ACCESS == grammar.ACLACCESSDISABLED {
+	rights := collectRelevantRights(rightAlternatives)
+	resource := superpathFormulaResource(in, m.basePath)
+	grants := matchedGrants{byRight: make(map[grammar.RightsEnum][]grammar.LogicalExpression, len(rights))}
+	rules := m.rules
+	if in.indexIdentifierRules {
+		rules = m.finiteRules.candidates(rules, in.Claims)
+	}
+	for _, rule := range rules {
+		if !rule.eligible(rights, in.Claims) {
 			continue
 		}
-		// Gate 1: rights
-		if !rightsContainsAny(acl.RIGHTS, rightAlternatives) {
+		match := rule.routes.match(in.Path, m.basePath, in.objectContext)
+		if !match.access {
 			continue
 		}
-		// Gate 2: attributes
-		if !attributesSatisfiedAll(attrs, in.Claims) {
-			continue
-		}
-		// Gate 3: objects
-		accessWithOptinalFilter := matchObjects(objs, in.Path, m.basePath, in.objectContext)
-		if !accessWithOptinalFilter.access {
-			continue
-		}
-
-		combinedLE := lexpr
-		if accessWithOptinalFilter.le != nil {
-			if combinedLE == nil {
-				// no rule formula -> use route formula as-is
-				combinedLE = accessWithOptinalFilter.le
-			} else {
-				// wrap both in an AND
-				andExpr := grammar.LogicalExpression{
-					And: []grammar.LogicalExpression{
-						*combinedLE,
-						*accessWithOptinalFilter.le,
-					},
-				}
-				combinedLE = &andExpr
-			}
-		}
-
-		// Gate 4: formula → adapt for backend filtering
-		if combinedLE == nil {
-			// rule has no formula: should not happen -> deny access
+		formula := combineRuleAndObjectFormula(rule.lexpr, match.le)
+		if formula == nil {
 			return AuthorizationEvaluation{Reason: DecisionNoMatch}
 		}
-
-		adapted, decision := combinedLE.SimplifyForBackendFilterWithOptions(resolver, opts)
-		if decision == grammar.SimplifyFalse || decision == grammar.SimplifyIndeterminate {
-			continue
+		grant, allowed := evaluation.grant(rule, formula, match.coverages)
+		if allowed && superpathGrantSupported(grant.formula, grant.filters, resource) {
+			grants.add(grant, rights, rule.acl.RIGHTS)
 		}
-		fragments := simplifyRuleFragmentFilters(r.filterList, resolver, opts, omitResponseFilters)
-		if !superpathGrantSupported(adapted, fragments, formulaResource) {
-			continue
-		}
-		if r.id != "" {
-			matchedRuleIDs = append(matchedRuleIDs, r.id)
-		}
-		for fragment := range fragments {
-			allFragments[fragment] = struct{}{}
-		}
-
-		for _, right := range relevantRights {
-			if !ruleAllowsRight(acl.RIGHTS, right) {
-				continue
-			}
-			ruleExprsByRight[right] = append(ruleExprsByRight[right], adapted)
-		}
-
-		ruleExprs = append(ruleExprs, QueryFilter{
-			Formula: &adapted,
-			Filters: fragments,
-		})
-		grantAlternatives = append(grantAlternatives, CompiledGrantAlternative{
-			ruleID:    r.id,
-			rights:    acl.RIGHTS,
-			formula:   adapted,
-			filters:   fragments,
-			coverages: accessWithOptinalFilter.coverages,
-		})
 	}
-
-	if len(ruleExprs) == 0 {
-		return AuthorizationEvaluation{Reason: DecisionNoMatch}
-	}
-
-	combined := grammar.LogicalExpression{Or: []grammar.LogicalExpression{}}
-	completeRead := len(ruleExprs) > 1 && len(relevantRights) == 1 && relevantRights[0] == grammar.RightsEnumREAD
 	var startPath string
-	if completeRead && len(allFragments) > 0 {
+	if len(grants.alternatives) > 1 && len(rights) == 1 && rights[0] == grammar.RightsEnumREAD {
 		startPath = readElementStartPath(in.Path, m.basePath)
 	}
-	combinedFragments := mergeRuleFragmentFilters(ruleExprs, allFragments, completeRead, startPath)
-	for _, qfr := range ruleExprs {
-		combined.Or = append(combined.Or, *qfr.Formula)
-	}
-
-	simplified, decision := combined.SimplifyForBackendFilterWithOptions(resolver, opts)
-	combinedByRight := make(map[grammar.RightsEnum]grammar.LogicalExpression, len(relevantRights))
-	for _, right := range relevantRights {
-		combinedByRight[right] = boolExpression(false)
-		expressions := ruleExprsByRight[right]
-		if len(expressions) == 0 {
-			continue
-		}
-
-		combinedRight := grammar.LogicalExpression{
-			Or: expressions,
-		}
-		simplifiedRight, rightDecision := combinedRight.SimplifyForBackendFilterWithOptions(resolver, opts)
-		switch rightDecision {
-		case grammar.SimplifyFalse, grammar.SimplifyIndeterminate:
-			combinedByRight[right] = boolExpression(false)
-		case grammar.SimplifyTrue:
-			combinedByRight[right] = boolExpression(true)
-		default:
-			combinedByRight[right] = simplifiedRight
-		}
-	}
-
-	hasFormula := true
-	switch decision {
-	case grammar.SimplifyFalse, grammar.SimplifyIndeterminate:
-		return AuthorizationEvaluation{Reason: DecisionNoMatch}
-	case grammar.SimplifyTrue:
-		hasFormula = false
-	}
-
-	hasRightScopedFormulas := len(combinedByRight) > 0
-	var qf *QueryFilter
-	if hasFormula || len(combinedFragments) > 0 || hasRightScopedFormulas {
-		qf = &QueryFilter{}
-		if hasFormula {
-			qf.Formula = &simplified
-		}
-		if hasRightScopedFormulas {
-			qf.FormulasByRight = combinedByRight
-		}
-		if len(combinedFragments) > 0 {
-			qf.Filters = combinedFragments
-		}
-	}
-
-	return AuthorizationEvaluation{
-		Allowed:       true,
-		Reason:        DecisionAllow,
-		QueryFilter:   qf,
-		PolicyID:      m.policyID,
-		MatchedRuleID: strings.Join(matchedRuleIDs, ","),
-		alternatives:  grantAlternatives,
-	}
-}
-
-func rightsContainsAny(hay []grammar.RightsEnum, alternatives [][]grammar.RightsEnum) bool {
-	for _, rights := range alternatives {
-		for _, right := range rights {
-			if ruleAllowsRight(hay, right) {
-				return true
-			}
-		}
-	}
-	return false
+	return evaluation.decision(m.policyID, rights, grants, startPath)
 }
 
 func collectRelevantRights(alternatives [][]grammar.RightsEnum) []grammar.RightsEnum {

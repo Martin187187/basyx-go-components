@@ -82,7 +82,7 @@ func RegisterManagementRoutes(r chi.Router, runtime *Runtime, kinds ...ResourceK
 	}
 	for _, route := range runtime.Coordinator.managementRoutes(kinds) {
 		runtime.Coordinator.registerManagementRoute(route.method, route.pattern)
-		r.Method(route.method, route.pattern, route.handler)
+		r.Method(route.method, route.pattern, runtime.Coordinator.guardedManagementRoute(route))
 	}
 }
 

@@ -285,3 +285,22 @@ func TestRoundtrip(t *testing.T) {
 		})
 	}
 }
+
+func TestMatchesResourcePath(t *testing.T) {
+	for _, tc := range []struct {
+		path, id string
+		want     bool
+	}{
+		{"/shells/YQ==/$reference", "a", true}, {"/shells/YQ/$reference", "a", true},
+		{"/shells/YWI=/$reference", "ab", true}, {"/shells/YWI/$reference", "ab", true},
+		{"/shells/YWJj/$reference", "abc", true}, {"/shells/YWJj=/$reference", "abc", false},
+		{"/shells/YQ=/$reference", "a", false}, {"/shells/YQ===/$reference", "a", false},
+		{"/shells/YR==/$reference", "a", false}, {"/shells/YQ==/$reference", "b", false},
+		{"/shells/YQ==/$metadata", "a", false}, {"/submodels/YQ==/$reference", "a", false},
+		{"/shells/YQ==/nested/$reference", "a", false}, {"/shells//$reference", "", false},
+	} {
+		if got := MatchesResourcePath(tc.path, "/shells/", tc.id, "/$reference"); got != tc.want {
+			t.Errorf("MatchesResourcePath(%q,%q) = %v, want %v", tc.path, tc.id, got, tc.want)
+		}
+	}
+}

@@ -40,6 +40,7 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 	discoveryapiinternal "github.com/eclipse-basyx/basyx-go-components/internal/discoveryservice/api"
 )
 
@@ -95,6 +96,13 @@ func (s *CustomRegistryService) GetAllAssetAdministrationShellDescriptors(
 		}
 		if len(links) == 0 {
 			return emptyDescriptorPage(), nil
+		}
+
+		if s.discovery == nil {
+			ctx = dbpolicy.WithDTRDescriptorAssetLookup(ctx, assetIds, links)
+			return s.AssetAdministrationShellRegistryAPIAPIService.GetAllAssetAdministrationShellDescriptors(
+				ctx, limit, cursor, assetKind, assetType, nil, createdFrom, updatedFrom,
+			)
 		}
 
 		return s.getAllAssetAdministrationShellDescriptorsByAssetLinks(

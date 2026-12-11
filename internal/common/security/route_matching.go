@@ -184,58 +184,70 @@ func routePatternExpression(canonical string, segmentWildcards bool) string {
 	return "^" + expression + "$"
 }
 
-func matchRoutePattern(pattern string, authorizationPath string, segmentWildcards bool) bool {
-	compiled, err := compileRoutePattern(pattern, segmentWildcards)
-	if err != nil {
-		return false
-	}
-	return compiled.MatchString(normalizeRoutePath(authorizationPath))
+type compiledRuleObjects []compiledObject
+
+type compiledObject struct {
+	kind      grammar.OBJECTTYPE
+	routes    []compiledObjectRoute
+	coverages []semanticObjectCoverage
 }
 
-// matchRouteACL matches a ROUTE object. "*" matches any units, including
-// separators.
-func matchRouteACL(pattern, authorizationPath string) bool {
-	return matchRoutePattern(pattern, authorizationPath, false)
+type compiledObjectRoute struct {
+	pattern *regexp.Regexp
+	filter  *grammar.LogicalExpression
 }
 
-// matchRouteANT matches a route mapped from IDENTIFIABLE, REFERABLE or
-// DESCRIPTOR objects. "**" matches any units and "*" the units of one segment.
-func matchRouteANT(pattern, authorizationPath string) bool {
-	return matchRoutePattern(pattern, authorizationPath, true)
+type routePatternKey struct {
+	path             string
+	segmentWildcards bool
 }
 
-// prepareRuleRoutes validates every route of the rules, so an invalid policy
-// fails to load.
+// Route regular expressions and mapped row predicates belong to one immutable policy revision.
 func prepareRuleRoutes(rules []materializedRule, basePath string) error {
-	for ruleIndex, rule := range rules {
-		for _, object := range rule.objs {
-			if err := prepareObjectRoutes(object, basePath); err != nil {
-				return fmt.Errorf("rule %d: %w", ruleIndex+1, err)
+	patterns := make(map[routePatternKey]*regexp.Regexp)
+	for i := range rules {
+		rule := &rules[i]
+		rule.routes = make(compiledRuleObjects, 0, len(rule.objs))
+		for _, item := range rule.objs {
+			object, err := compileObjectRoutes(item, basePath, patterns)
+			if err != nil {
+				return fmt.Errorf("rule %d: %w", i+1, err)
 			}
+			rule.routes = append(rule.routes, object)
 		}
 	}
 	return nil
 }
 
-func prepareObjectRoutes(object grammar.ObjectItem, basePath string) error {
-	if object.Kind == grammar.Route && object.Route != nil {
-		if err := validateRouteObject(object.Route.Route, basePath); err != nil {
-			return fmt.Errorf("ROUTE %q: %w", object.Route.Route, err)
+func compileObjectRoutes(item grammar.ObjectItem, basePath string, patterns map[routePatternKey]*regexp.Regexp) (compiledObject, error) {
+	object := compiledObject{kind: item.Kind}
+	routes := mappedObjectRoutes(item, basePath)
+	if item.Kind == grammar.Route && item.Route != nil {
+		path := item.Route.Route
+		if path != strings.TrimSpace(path) {
+			return object, fmt.Errorf("ROUTE %q: SECURITY-ROUTEPATTERN-WHITESPACE route must not start or end with whitespace", path)
 		}
-		return nil
+		routes = []RouteWithFilter{{route: joinBasePath(basePath, path)}}
 	}
-	for _, mapped := range mappedObjectRoutes(object, basePath) {
-		if _, err := compileRoutePattern(mapped.route, true); err != nil {
-			return fmt.Errorf("%s route %q: %w", object.Kind, mapped.route, err)
+	if item.Kind == grammar.Referable {
+		object.coverages = semanticCoveragesForObject(item, SemanticResourceSME, basePath)
+	}
+	object.routes = make([]compiledObjectRoute, 0, len(routes))
+	for _, route := range routes {
+		key := routePatternKey{route.route, item.Kind != grammar.Route}
+		pattern := patterns[key]
+		if pattern == nil {
+			var err error
+			pattern, err = compileRoutePattern(key.path, key.segmentWildcards)
+			if err != nil {
+				if item.Kind == grammar.Route {
+					return object, fmt.Errorf("ROUTE %q: %w", item.Route.Route, err)
+				}
+				return object, fmt.Errorf("%s route %q: %w", item.Kind, route.route, err)
+			}
+			patterns[key] = pattern
 		}
+		object.routes = append(object.routes, compiledObjectRoute{pattern: pattern, filter: route.le})
 	}
-	return nil
-}
-
-func validateRouteObject(route string, basePath string) error {
-	if route != strings.TrimSpace(route) {
-		return errors.New("SECURITY-ROUTEPATTERN-WHITESPACE route must not start or end with whitespace")
-	}
-	_, err := compileRoutePattern(joinBasePath(basePath, route), false)
-	return err
+	return object, nil
 }

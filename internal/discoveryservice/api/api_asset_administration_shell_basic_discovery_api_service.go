@@ -137,6 +137,8 @@ func (s *AssetAdministrationShellBasicDiscoveryAPIAPIService) GetAllAssetLinksBy
 			return common.NewErrorResponse(
 				err, http.StatusNotFound, componentName, "GetAllAssetLinksById", "NotFound",
 			), nil
+		case common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "GetAllAssetLinksById", "Projection"), nil
 		case common.IsErrBadRequest(err):
 			slog.ErrorContext(ctx, "Error GetAllAssetLinksById: bad request", "error.code", "API-GETALLASSETLINKSBYID-VALIDATE", "error", err, "component", componentName, "decoded", string(decoded))
 			return common.NewErrorResponse(
@@ -192,6 +194,10 @@ func (s *AssetAdministrationShellBasicDiscoveryAPIAPIService) PostAllAssetLinksB
 		switch {
 		case common.IsErrDenied(err):
 			return common.NewErrorResponse(err, http.StatusForbidden, componentName, "PostAllAssetLinksById", "Denied"), nil
+		case common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "PostAllAssetLinksById", "Unavailable"), nil
+		case common.IsErrNotFound(err):
+			return common.NewErrorResponse(err, http.StatusNotFound, "DTRDISC", "PostAllAssetLinksById", "NotFound"), nil
 		case common.IsErrBadRequest(err):
 			slog.ErrorContext(ctx, "Error PostAllAssetLinksById: bad request", "error.code", "API-POSTALLASSETLINKSBYID-VALIDATE", "error", err, "component", componentName, "decode_discovery_identifier", string(decodeDiscoveryIdentifier))
 			return common.NewErrorResponse(
@@ -255,6 +261,8 @@ func (s *AssetAdministrationShellBasicDiscoveryAPIAPIService) AddAllAssetLinksBy
 			return common.NewErrorResponse(err, http.StatusNotFound, componentName, "AddAllAssetLinksById", "NotFound"), nil
 		case common.IsErrDenied(err):
 			return common.NewErrorResponse(err, http.StatusForbidden, componentName, "AddAllAssetLinksById", "Denied"), nil
+		case common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "AddAllAssetLinksById", "Unavailable"), nil
 		case common.IsErrBadRequest(err):
 			slog.ErrorContext(ctx, "Error AddAllAssetLinksById: bad request", "error.code", "API-ADDALLASSETLINKSBYID-VALIDATE", "error", err, "component", componentName, "decode_discovery_identifier", string(decodeDiscoveryIdentifier))
 			return common.NewErrorResponse(
@@ -318,6 +326,8 @@ func (s *AssetAdministrationShellBasicDiscoveryAPIAPIService) DeleteAllAssetLink
 		switch {
 		case common.IsErrDenied(err):
 			return common.NewErrorResponse(err, http.StatusForbidden, componentName, "DeleteAllAssetLinksById", "Forbidden"), nil
+		case common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "DeleteAllAssetLinksById", "Unavailable"), nil
 		case common.IsErrNotFound(err):
 			slog.ErrorContext(ctx, "Error DeleteAllAssetLinksById: not found", "error.code", "API-DELETEALLASSETLINKSBYID-FIND", "error", err, "component", componentName, "decoded", string(decoded))
 			return common.NewErrorResponse(

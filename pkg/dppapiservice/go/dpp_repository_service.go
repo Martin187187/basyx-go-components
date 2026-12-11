@@ -27,6 +27,7 @@
 package dppapi
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -300,17 +301,10 @@ func (s *DPPRepositoryService) deleteAASDescriptorIfEnabled(ctx context.Context,
 //   - ImplResponse: HTTP-style response containing the created DPP identifier or validation error
 //   - error: Unexpected service error, if one occurs outside normal response mapping
 func (s *DPPRepositoryService) CreateDPPFromJSON(ctx context.Context, data []byte) (ImplResponse, error) {
-	doc, header, err := decodeDPPDocument(data, true)
+	header, aas, submodels, err := prepareDPPCreate(data)
 	if err != nil {
 		return errorResponse(http.StatusBadRequest, err), nil
 	}
-
-	sections := contentSections(doc)
-	submodels, refs, err := s.buildSubmodels(header, sections, metadataSubmodelID(header.DigitalProductPassportID))
-	if err != nil {
-		return errorResponse(http.StatusBadRequest, err), nil
-	}
-	aas := buildAAS(header, refs)
 
 	err = s.aasRepo.ExecuteInTransaction("DPP-CREATEDPP-STARTTX", "DPP-CREATEDPP-COMMITTX", func(tx *sql.Tx) error {
 		conditional.TouchComposite(ctx, tx, dppRef(aas.ID()), nil, dppMembers(aas), conditional.OpCreate)
@@ -331,6 +325,36 @@ func (s *DPPRepositoryService) CreateDPPFromJSON(ctx context.Context, data []byt
 	return Response(http.StatusCreated, CreateDppResponse{DigitalProductPassportId: header.DigitalProductPassportID}), nil
 }
 
+func prepareDPPCreate(data []byte) (dppHeader, types.IAssetAdministrationShell, []types.ISubmodel, error) {
+	doc, header, err := decodeDPPDocument(data, true)
+	if err != nil {
+		return dppHeader{}, nil, nil, err
+	}
+	submodels, refs, err := buildDPPSubmodels(header, contentSections(doc), metadataSubmodelID(header.DigitalProductPassportID))
+	if err != nil {
+		return dppHeader{}, nil, nil, err
+	}
+	return header, buildAAS(header, refs), submodels, nil
+}
+
+// Guarded creation validates the entire document before opening the write transaction.
+// A member failure retains the reference handler's earlier Shell/member conflict precedence.
+func verifyDPPCreate(mode commonmodel.VerificationMode, aas types.IAssetAdministrationShell, submodels []types.ISubmodel) (string, error) {
+	if err := aasrepositorydb.ValidateShellForWrite(aas, mode, "AASREPO-NEWAAS"); err != nil {
+		return "shell", fmt.Errorf("DPP-CREATEDPP-CREATEAAS create AAS: %w", err)
+	}
+	for index, sm := range submodels {
+		if err := submodelrepositorydb.ValidateSubmodelForWrite(sm, mode, "SMREPO-NEWSM"); err != nil {
+			step := "content"
+			if index == 0 {
+				step = "metadata"
+			}
+			return step, fmt.Errorf("DPP-CREATEDPP-CREATESUBMODEL create submodel %s: %w", sm.ID(), err)
+		}
+	}
+	return "complete", nil
+}
+
 // UpdateDPPFromJSON applies a JSON merge patch to an existing DPP.
 //
 // Parameters:
@@ -347,15 +371,19 @@ func (s *DPPRepositoryService) UpdateDPPFromJSON(ctx context.Context, dppID stri
 	if err != nil {
 		return errorResponse(http.StatusBadRequest, err), nil
 	}
-	resolved, currentContent, current, err := s.loadDPPUpdateState(ctx, dppID)
+	mutationCtx, err := dppMutationContext(ctx)
 	if err != nil {
 		return mapPersistenceError(err, http.StatusInternalServerError), nil
 	}
-	update, err := s.prepareDPPUpdate(ctx, dppID, patch, resolved, currentContent, current)
+	resolved, currentContent, current, err := s.loadDPPUpdateState(mutationCtx, dppID)
+	if err != nil {
+		return mapPersistenceError(err, http.StatusInternalServerError), nil
+	}
+	update, err := s.prepareDPPUpdate(mutationCtx, dppID, patch, resolved, currentContent, current)
 	if err != nil {
 		return mapPersistenceError(err, http.StatusBadRequest), nil
 	}
-	err = s.persistDPPUpdate(ctx, resolved, update)
+	err = s.persistDPPUpdate(mutationCtx, resolved, update)
 	if err != nil {
 		return mapPersistenceError(err, http.StatusConflict), nil
 	}
@@ -365,6 +393,19 @@ func (s *DPPRepositoryService) UpdateDPPFromJSON(ctx context.Context, dppID stri
 		return mapPersistenceError(err, http.StatusInternalServerError), nil
 	}
 	return Response(http.StatusOK, updated), nil
+}
+
+func dppMutationContext(ctx context.Context) (context.Context, error) {
+	filter := auth.GetQueryFilter(ctx)
+	if !dppScopedMutations(ctx) || filter == nil || len(filter.Filters) == 0 {
+		return ctx, nil
+	}
+	return auth.ContextWithoutFragmentFilters(ctx)
+}
+
+func dppScopedMutations(ctx context.Context) bool {
+	cfg, ok := common.ConfigFromContext(ctx)
+	return ok && cfg != nil && cfg.PolicyEnforcementEnabled
 }
 
 type preparedDPPUpdate struct {
@@ -394,7 +435,7 @@ func (s *DPPRepositoryService) loadDPPUpdateState(
 	ctx context.Context,
 	dppID string,
 ) (resolvedDPP, []types.ISubmodel, dppDocument, error) {
-	resolved, err := s.resolveSubmodels(ctx, dppID, time.Time{})
+	resolved, err := s.resolveCurrentDPP(ctx, dppID, dppID, dppScopedMutations(ctx))
 	if err != nil {
 		return resolvedDPP{}, nil, nil, err
 	}
@@ -443,7 +484,7 @@ func (s *DPPRepositoryService) persistDPPUpdate(ctx context.Context, resolved re
 		after = update.aas
 	}
 	return s.aasRepo.ExecuteInTransaction("DPP-UPDDPP-STARTTX", "DPP-UPDDPP-COMMITTX", func(tx *sql.Tx) error {
-		if err := s.lockDPPForUpdateInTransaction(ctx, tx, resolved.aas.ID(), dppMembers(resolved.aas), dppMembers(after)); err != nil {
+		if err := s.lockDPPForUpdateInTransaction(ctx, tx, resolved.aas.ID(), dppMembers(resolved.aas), dppMembers(after), resolved.snapshot); err != nil {
 			return err
 		}
 		return s.persistDPPUpdateInTransaction(ctx, tx, resolved.aas.ID(), update)
@@ -459,11 +500,12 @@ func (s *DPPRepositoryService) lockDPPForUpdateInTransaction(
 	dppID string,
 	before []conditional.ResourceRef,
 	after []conditional.ResourceRef,
+	snapshot *conditional.CompositeSnapshot,
 ) error {
 	if err := s.aasRepo.LockAssetAdministrationShellForUpdateInTransaction(ctx, tx, dppID); err != nil {
 		return fmt.Errorf("DPP-UPDDPP-LOCKAAS lock AAS %s: %w", dppID, err)
 	}
-	conditional.TouchComposite(ctx, tx, dppRef(dppID), before, after, conditional.OpUpdate)
+	conditional.TouchCompositeIfCurrent(ctx, tx, dppRef(dppID), before, after, conditional.OpUpdate, snapshot)
 	return nil
 }
 
@@ -937,7 +979,7 @@ func (s *DPPRepositoryService) ReadDPPIdsByProductIds(ctx context.Context, reque
 //   - ImplResponse: HTTP-style response containing the DPP data element or mapped error payload
 //   - error: Unexpected service error, if one occurs outside normal response mapping
 func (s *DPPRepositoryService) ReadDataElement(ctx context.Context, dppID string, elementIDPath string, representation Representation) (ImplResponse, error) {
-	submodelID, idShortPath, _, err := s.resolveElementPath(ctx, dppID, elementIDPath)
+	submodelID, idShortPath, _, err := s.resolveElementPath(ctx, dppID, elementIDPath, false)
 	if err != nil {
 		return mapPersistenceError(err, http.StatusBadRequest), nil
 	}
@@ -974,21 +1016,20 @@ func (s *DPPRepositoryService) ReadDataElement(ctx context.Context, dppID string
 //   - error: Unexpected service error, if one occurs outside normal response mapping
 func (s *DPPRepositoryService) UpdateDataElementFromJSON(ctx context.Context, dppID string, elementIDPath string, data []byte) (ImplResponse, error) {
 	ctx = common.WithWriterPostgresReads(ctx)
-	decoder := json.NewDecoder(strings.NewReader(string(data)))
-	decoder.UseNumber()
-	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return errorResponse(http.StatusBadRequest, fmt.Errorf("DPP-UPDELEM-DECODE decode element body: %w", err)), nil
+	value, invalid := decodeDPPElementPatch(elementIDPath, data)
+	if invalid != nil {
+		return *invalid, nil
 	}
-	if err := rejectExpandedDataElementShape(elementIDPath, value); err != nil {
-		return errorResponse(http.StatusBadRequest, err), nil
+	mutationCtx, err := dppMutationContext(ctx)
+	if err != nil {
+		return mapPersistenceError(err, http.StatusInternalServerError), nil
 	}
-	submodelID, idShortPath, resolved, err := s.resolveElementPath(ctx, dppID, elementIDPath)
+	submodelID, idShortPath, resolved, err := s.resolveElementPath(mutationCtx, dppID, elementIDPath, dppScopedMutations(ctx))
 	if err != nil {
 		return mapPersistenceError(err, http.StatusBadRequest), nil
 	}
 	metadata := resolved.metadata
-	existing, err := s.submodelRepo.GetSubmodelElement(ctx, submodelID, idShortPath, true, "deep")
+	existing, err := s.submodelRepo.GetSubmodelElement(mutationCtx, submodelID, idShortPath, true, "deep")
 	if err != nil {
 		return mapPersistenceError(err, http.StatusNotFound), nil
 	}
@@ -998,16 +1039,46 @@ func (s *DPPRepositoryService) UpdateDataElementFromJSON(ctx context.Context, dp
 		return errorResponse(http.StatusBadRequest, err), nil
 	}
 	preserveElementMetadata(existing, element)
-	if err = s.preserveManagedElementAttachments(ctx, submodelID, idShortPath, existing, element); err != nil {
+	if err = s.preserveManagedElementAttachments(mutationCtx, submodelID, idShortPath, existing, element); err != nil {
 		return errorResponse(http.StatusInternalServerError, err), nil
 	}
 	metadata, err = updatedMetadata(metadata)
 	if err != nil {
 		return mapPersistenceError(err, http.StatusInternalServerError), nil
 	}
+	err = s.persistDPPElementUpdate(mutationCtx, dppID, submodelID, idShortPath, element, metadata, resolved)
+	if err != nil {
+		return mapPersistenceError(err, http.StatusConflict), nil
+	}
+
+	return s.ReadDataElement(ctx, dppID, elementIDPath, REPRESENTATION_COMPRESSED)
+}
+
+func decodeDPPElementPatch(elementIDPath string, data []byte) (any, *ImplResponse) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		failure := errorResponse(http.StatusBadRequest, fmt.Errorf("DPP-UPDELEM-DECODE decode element body: %w", err))
+		return nil, &failure
+	}
+	if err := rejectExpandedDataElementShape(elementIDPath, value); err != nil {
+		failure := errorResponse(http.StatusBadRequest, err)
+		return nil, &failure
+	}
+	return value, nil
+}
+
+func (s *DPPRepositoryService) persistDPPElementUpdate(
+	ctx context.Context,
+	dppID, submodelID, idShortPath string,
+	element types.ISubmodelElement,
+	metadata types.ISubmodel,
+	resolved resolvedDPP,
+) error {
 	members := dppMembers(resolved.aas)
-	err = s.aasRepo.ExecuteInTransaction("DPP-UPDELEM-STARTTX", "DPP-UPDELEM-COMMITTX", func(tx *sql.Tx) error {
-		if err := s.lockDPPForUpdateInTransaction(ctx, tx, dppID, members, members); err != nil {
+	return s.aasRepo.ExecuteInTransaction("DPP-UPDELEM-STARTTX", "DPP-UPDELEM-COMMITTX", func(tx *sql.Tx) error {
+		if err := s.lockDPPForUpdateInTransaction(ctx, tx, dppID, members, members, resolved.snapshot); err != nil {
 			return err
 		}
 		if _, err := s.submodelRepo.PutSubmodelElementInTransaction(ctx, tx, submodelID, idShortPath, element); err != nil {
@@ -1021,11 +1092,6 @@ func (s *DPPRepositoryService) UpdateDataElementFromJSON(ctx context.Context, dp
 			previous: putResult.Previous, submitted: metadata,
 		}})
 	})
-	if err != nil {
-		return mapPersistenceError(err, http.StatusConflict), nil
-	}
-
-	return s.ReadDataElement(ctx, dppID, elementIDPath, REPRESENTATION_COMPRESSED)
 }
 
 func (s *DPPRepositoryService) preserveManagedElementAttachments(
@@ -1145,6 +1211,7 @@ func (s *DPPRepositoryService) UpdateDPPById(ctx context.Context, dppID string, 
 }
 
 type resolvedDPP struct {
+	snapshot  *conditional.CompositeSnapshot
 	metadata  types.ISubmodel
 	submodels []types.ISubmodel
 	aas       types.IAssetAdministrationShell
@@ -1319,6 +1386,10 @@ func (s *DPPRepositoryService) resolveSubmodelsForAAS(
 	if !at.IsZero() {
 		return s.resolveSubmodelsWith(aasID, dppID, historicalDPPLoader(ctx, s, at))
 	}
+	return s.resolveCurrentDPP(ctx, aasID, dppID, false)
+}
+
+func (s *DPPRepositoryService) resolveCurrentDPP(ctx context.Context, aasID, dppID string, captureSnapshot bool) (resolvedDPP, error) {
 	var resolved resolvedDPP
 	err := s.aasRepo.ExecuteInReadTransaction(ctx, "DPP-RESOLVE-STARTTX", "DPP-RESOLVE-COMMITTX", func(tx *sql.Tx) error {
 		var resolveErr error
@@ -1326,7 +1397,12 @@ func (s *DPPRepositoryService) resolveSubmodelsForAAS(
 		if resolveErr != nil {
 			return resolveErr
 		}
-		return conditional.ObserveComposite(ctx, tx, dppRef(dppID), dppMembers(resolved.aas))
+		members := dppMembers(resolved.aas)
+		if captureSnapshot {
+			resolved.snapshot, resolveErr = conditional.CaptureCompositeSnapshot(ctx, tx, members)
+			return resolveErr
+		}
+		return conditional.ObserveComposite(ctx, tx, dppRef(dppID), members)
 	})
 	return resolved, err
 }
@@ -1581,7 +1657,7 @@ func contentSpecificationIDsFromStrings(rawItems []string) ([]string, error) {
 	return ids, nil
 }
 
-func (s *DPPRepositoryService) buildSubmodels(header dppHeader, sections map[string]any, metadataID string) ([]types.ISubmodel, []types.IReference, error) {
+func buildDPPSubmodels(header dppHeader, sections map[string]any, metadataID string) ([]types.ISubmodel, []types.IReference, error) {
 	metadata := buildMetadataSubmodelWithID(metadataID, header)
 	submodels := []types.ISubmodel{metadata}
 	refs := []types.IReference{submodelReference(metadata.ID())}
@@ -1603,11 +1679,11 @@ func (s *DPPRepositoryService) buildSubmodels(header dppHeader, sections map[str
 	return submodels, refs, nil
 }
 
-func (s *DPPRepositoryService) resolveElementPath(ctx context.Context, dppID string, elementIDPath string) (string, string, resolvedDPP, error) {
+func (s *DPPRepositoryService) resolveElementPath(ctx context.Context, dppID string, elementIDPath string, captureSnapshot bool) (string, string, resolvedDPP, error) {
 	if err := validateDPPElementPath(elementIDPath); err != nil {
 		return "", "", resolvedDPP{}, err
 	}
-	resolved, err := s.resolveSubmodels(ctx, dppID, time.Time{})
+	resolved, err := s.resolveCurrentDPP(ctx, dppID, dppID, captureSnapshot)
 	if err != nil {
 		return "", "", resolvedDPP{}, err
 	}

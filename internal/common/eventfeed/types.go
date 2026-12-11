@@ -130,7 +130,8 @@ type AuthCapabilities struct {
 
 // cursorData is the decoded keyset pagination cursor payload.
 type cursorData struct {
-	AfterSeq     int64        `json:"afterSeq"`
+	AfterSeq     int64        `json:"afterSeq,omitempty"`
+	EventID      string       `json:"eventId,omitempty"`
 	Version      int          `json:"version,omitempty"`
 	Since        *time.Time   `json:"since,omitempty"`
 	Filter       string       `json:"filter,omitempty"`

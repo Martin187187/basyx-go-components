@@ -35,6 +35,7 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/basyxconfigurationservice"
 	"github.com/eclipse-basyx/basyx-go-components/internal/basyxconfigurationservice/sequences"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/abacpolicy"
 )
 
 func main() {
@@ -43,9 +44,15 @@ func main() {
 	configPath := ""
 	databaseSchema := ""
 	customPatchPath := ""
+	previousAdminsPath := ""
+	publisherService := ""
+	requestKeyChangePath := ""
 	flag.StringVar(&configPath, "config", "", "Path to config file")
 	flag.StringVar(&databaseSchema, "databaseSchema", "", "Path to Database Schema file")
 	flag.StringVar(&customPatchPath, "customPatchPath", "", "Path to Database Schema Patch files")
+	flag.StringVar(&previousAdminsPath, "publish-rebac-administrators-from", "", "Rotate the configured scope from the previous issuer-qualified administrator list in this JSON file")
+	flag.StringVar(&publisherService, "publish-startup-policy-for", "", "Apply the nominated service's startup policy using its configuration and publisher credential")
+	flag.StringVar(&requestKeyChangePath, "change-request-binding-key", "", "Rotate or revoke a protected login signing key using a JSON file")
 	flag.Parse()
 
 	cfg, err := common.LoadConfig(configPath)
@@ -68,6 +75,45 @@ func main() {
 		)
 		stop()
 		os.Exit(1)
+	}
+
+	if multipleOperations(publisherService, previousAdminsPath, requestKeyChangePath) {
+		slog.Error("Choose a single configuration service operation", "error.code", "BASYXCFG-MAIN-OPERATIONS")
+		stop()
+		os.Exit(1)
+	}
+
+	if requestKeyChangePath != "" {
+		version, changeErr := sequences.ChangeRequestBindingKey(ctx, cfg, requestKeyChangePath)
+		stop()
+		if changeErr != nil {
+			slog.Error("Request binding key change failed", "error.code", "BASYXCFG-MAIN-KEYCHANGE", "error", changeErr)
+			os.Exit(1)
+		}
+		slog.Info("Request binding key change complete", "key.version", version)
+		return
+	}
+
+	if publisherService != "" {
+		err = abacpolicy.PublishStartupPolicy(ctx, cfg, publisherService)
+		stop()
+		if err != nil {
+			slog.Error("Startup policy publication failed", "error.code", "BASYXCFG-MAIN-STARTUPPOLICY", "error", err)
+			os.Exit(1)
+		}
+		slog.Info("Service startup policy initialization complete", "service", publisherService)
+		return
+	}
+
+	if previousAdminsPath != "" {
+		err = sequences.PublishReBACAdministrators(ctx, cfg, previousAdminsPath)
+		stop()
+		if err != nil {
+			slog.Error("ReBAC administrator publication failed", "error.code", "BASYXCFG-MAIN-ADMINPUBLISHER", "error", err)
+			os.Exit(1)
+		}
+		slog.Info("Scoped ReBAC administrator publication complete")
+		return
 	}
 
 	patchBasePath := "/app/patches"
@@ -106,8 +152,12 @@ func main() {
 	schemInit.Register(sequences.NewSchemaPatch(execCtx, filepath.Join(patchBasePath, "1_2_1.sql"), "v1.2.1"))
 	schemInit.Register(sequences.NewSchemaPatch(execCtx, filepath.Join(patchBasePath, "1_2_2.sql"), "v1.2.2"))
 	schemInit.Register(sequences.NewSchemaPatch(execCtx, filepath.Join(patchBasePath, "1_2_3.sql"), "v1.2.3"))
+	schemInit.Register(sequences.NewEnforcementPrototypeCheck(execCtx))
 	schemInit.Register(sequences.NewSchemaPatch(execCtx, filepath.Join(patchBasePath, "1_2_4.sql"), "v1.2.4"))
-	schemInit.Register(sequences.NewSchemaPatch(execCtx, filepath.Join(patchBasePath, "1_2_5.sql"), common.CURRENT_DATABASE_VERSION))
+	schemInit.Register(sequences.NewSchemaPatch(execCtx, filepath.Join(patchBasePath, "1_2_5.sql"), "v1.2.5"))
+	schemInit.Register(sequences.NewSchemaPatch(execCtx, filepath.Join(patchBasePath, "1_2_6.sql"), common.CURRENT_DATABASE_VERSION))
+
+	schemInit.Register(sequences.NewEnforcementMigration(execCtx, os.Getenv("RLS_PV_MIGRATION_PATH"), os.Getenv("RLS_PV_BINDING_KEYS_PATH")))
 
 	if err = schemInit.Execute(); err != nil {
 		slog.Error("configuration failed", "error.code", "BASYXCFG-MAIN-EXECUTE", "error", err)
@@ -121,4 +171,14 @@ func main() {
 
 	slog.Info("BaSyx configuration completed successfully")
 	stop()
+}
+
+func multipleOperations(values ...string) bool {
+	active := 0
+	for _, value := range values {
+		if value != "" {
+			active++
+		}
+	}
+	return active > 1
 }

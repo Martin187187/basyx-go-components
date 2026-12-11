@@ -43,16 +43,20 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/descriptors"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 	"github.com/jackc/pgx/v5"
 )
 
 // PostgreSQLAASRegistryDatabase is a PostgreSQL-backed implementation of the AAS
 // registry database. It is safe for concurrent use by multiple goroutines.
 type PostgreSQLAASRegistryDatabase struct {
-	writerDB     *sql.DB
-	readerDB     *sql.DB
-	cacheEnabled bool
+	writerDB        *sql.DB
+	readerDB        *sql.DB
+	cacheEnabled    bool
+	protectedReader *dbpolicy.Reader
+	protectedWriter *dbpolicy.Writer
 }
 
 // NewPostgreSQLAASRegistryDatabaseFromDB creates a new backend instance from an existing DB pool.
@@ -82,6 +86,24 @@ func NewPostgreSQLAASRegistryDatabaseFromPools(
 		readerDB:     reader,
 		cacheEnabled: cacheEnabled,
 	}, nil
+}
+
+// SetProtectedReader selects the scope-bound payload credential for registered operations.
+func (p *PostgreSQLAASRegistryDatabase) SetProtectedReader(reader *dbpolicy.Reader) {
+	p.protectedReader = reader
+}
+
+// SetProtectedWriter selects the scope-bound credential for supported descriptor mutations.
+func (p *PostgreSQLAASRegistryDatabase) SetProtectedWriter(writer *dbpolicy.Writer) {
+	p.protectedWriter = writer
+}
+
+// UsesProtectedReader indicates whether the registry serves protected projections.
+func (p *PostgreSQLAASRegistryDatabase) UsesProtectedReader() bool { return p.protectedReader != nil }
+
+// GetProtectedIdentifierPage returns only Shell descriptor IDs selected by the signed query.
+func (p *PostgreSQLAASRegistryDatabase) GetProtectedIdentifierPage(ctx context.Context, limit int32, cursor string, query grammar.Query) ([]string, string, error) {
+	return p.protectedReader.ReadIdentifiers(ctx, p.writerDB, auth.ShellDescriptorQueryPattern, query, limit, cursor)
 }
 
 func (p *PostgreSQLAASRegistryDatabase) readDB(ctx context.Context) *sql.DB {
@@ -155,6 +177,9 @@ func (p *PostgreSQLAASRegistryDatabase) InsertAdministrationShellDescriptor(
 	ctx context.Context,
 	aasd model.AssetAdministrationShellDescriptor,
 ) (model.AssetAdministrationShellDescriptor, error) {
+	if p.UsesProtectedWriter() {
+		return p.protectedWriter.CreateShellDescriptor(ctx, aasd)
+	}
 	if p.canInsertWithoutTransaction(ctx) {
 		return p.insertAdministrationShellDescriptorBatch(ctx, aasd)
 	}
@@ -473,6 +498,9 @@ func (p *PostgreSQLAASRegistryDatabase) GetAssetAdministrationShellDescriptorByI
 	ctx context.Context,
 	aasIdentifier string,
 ) (model.AssetAdministrationShellDescriptor, error) {
+	if p.protectedReader != nil {
+		return p.readProtectedDescriptor(ctx, aasIdentifier)
+	}
 	var result model.AssetAdministrationShellDescriptor
 	err := common.ExecuteInReadTransaction(ctx, p.readDB(ctx), "AASREG-GETAASDESC-STARTTX", "AASREG-GETAASDESC-COMMIT", func(tx *sql.Tx) error {
 		var txErr error
@@ -502,6 +530,9 @@ func (p *PostgreSQLAASRegistryDatabase) DeleteAssetAdministrationShellDescriptor
 	ctx context.Context,
 	aasIdentifier string,
 ) error {
+	if p.protectedWriter != nil {
+		return p.protectedWriter.DeleteShellDescriptor(ctx, aasIdentifier)
+	}
 	return common.ExecuteInTransaction(p.writerDB, "AASREG-DELAASDESC-STARTTX", "AASREG-DELAASDESC-COMMIT", func(tx *sql.Tx) error {
 		return p.DeleteAssetAdministrationShellDescriptorByIDInTransaction(ctx, tx, aasIdentifier)
 	})
@@ -834,6 +865,9 @@ func (p *PostgreSQLAASRegistryDatabase) ListSubmodelDescriptorsForAAS(
 	limit int32,
 	cursor string,
 ) ([]model.SubmodelDescriptor, string, error) {
+	if p.protectedReader != nil {
+		return p.readProtectedEmbeddedDescriptorPage(ctx, aasID, limit, cursor)
+	}
 	var result []model.SubmodelDescriptor
 	var nextCursor string
 	err := common.ExecuteInReadTransaction(ctx, p.readDB(ctx), "AASREG-LISTSMDESC-STARTTX", "AASREG-LISTSMDESC-COMMIT", func(tx *sql.Tx) error {
@@ -844,6 +878,24 @@ func (p *PostgreSQLAASRegistryDatabase) ListSubmodelDescriptorsForAAS(
 	return result, nextCursor, err
 }
 
+// UsesProtectedWriter indicates that descriptor writes use scoped PostgreSQL operations.
+func (p *PostgreSQLAASRegistryDatabase) UsesProtectedWriter() bool {
+	return p.protectedWriter != nil
+}
+
+// PutProtectedShellDescriptor replaces or creates the addressed Descriptor in PostgreSQL.
+func (p *PostgreSQLAASRegistryDatabase) PutProtectedShellDescriptor(ctx context.Context, descriptor model.AssetAdministrationShellDescriptor) (model.AssetAdministrationShellDescriptor, bool, error) {
+	return p.protectedWriter.PutShellDescriptor(ctx, descriptor)
+}
+
+// PutProtectedEmbeddedDescriptor writes a signed child through the guarded transaction.
+func (p *PostgreSQLAASRegistryDatabase) PutProtectedEmbeddedDescriptor(ctx context.Context, aasID, childID string, descriptor model.SubmodelDescriptor) (model.SubmodelDescriptor, bool, error) {
+	if p.protectedWriter == nil {
+		return model.SubmodelDescriptor{}, false, common.NewInternalServerError("AASREG-PUTEMBEDDEDESC-WRITER protected writer is required")
+	}
+	return p.protectedWriter.PutEmbeddedDescriptor(ctx, aasID, childID, descriptor)
+}
+
 // InsertSubmodelDescriptorForAAS inserts a submodel descriptor and associates
 // it with the specified AAS ID.
 func (p *PostgreSQLAASRegistryDatabase) InsertSubmodelDescriptorForAAS(
@@ -851,6 +903,9 @@ func (p *PostgreSQLAASRegistryDatabase) InsertSubmodelDescriptorForAAS(
 	aasID string,
 	submodel model.SubmodelDescriptor,
 ) (model.SubmodelDescriptor, error) {
+	if p.UsesProtectedWriter() {
+		return p.protectedWriter.CreateEmbeddedDescriptor(ctx, aasID, submodel)
+	}
 	var result model.SubmodelDescriptor
 	err := common.ExecuteInTransaction(p.writerDB, "AASREG-INSERTSMDESCFORAAS-STARTTX", "AASREG-INSERTSMDESCFORAAS-COMMIT", func(tx *sql.Tx) error {
 		previousSnapshot, snapshotErr := loadDescriptorHistorySnapshotBeforeMutationTx(ctx, tx, aasID)
@@ -950,6 +1005,9 @@ func (p *PostgreSQLAASRegistryDatabase) GetSubmodelDescriptorForAASByID(
 	aasID string,
 	submodelID string,
 ) (model.SubmodelDescriptor, error) {
+	if p.protectedReader != nil {
+		return p.readProtectedEmbeddedDescriptor(ctx, aasID, submodelID)
+	}
 	var result model.SubmodelDescriptor
 	err := common.ExecuteInReadTransaction(ctx, p.readDB(ctx), "AASREG-GETSMDESC-STARTTX", "AASREG-GETSMDESC-COMMIT", func(tx *sql.Tx) error {
 		var txErr error
@@ -966,6 +1024,9 @@ func (p *PostgreSQLAASRegistryDatabase) DeleteSubmodelDescriptorForAASByID(
 	aasID string,
 	submodelID string,
 ) error {
+	if p.protectedWriter != nil {
+		return p.protectedWriter.DeleteEmbeddedDescriptor(ctx, aasID, submodelID)
+	}
 	return common.ExecuteInTransaction(p.writerDB, "AASREG-DELSMDESCFORAAS-STARTTX", "AASREG-DELSMDESCFORAAS-COMMIT", func(tx *sql.Tx) error {
 		var previousSnapshot map[string]any
 		var beforeDelete func() error

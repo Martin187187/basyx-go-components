@@ -209,16 +209,20 @@ func (s *AuthorizationSession) PolicyID() string {
 }
 
 func (s *AuthorizationSession) evaluate(method string, requestPath string) AuthorizationEvaluation {
+	return s.evaluateRoute(method, requestPath, requestPath)
+}
+
+func (s *AuthorizationSession) evaluateRoute(method, policyPath, routePath string) AuthorizationEvaluation {
+	return s.evaluateRequestRoute(method, policyPath, routePath, false)
+}
+
+func (s *AuthorizationSession) evaluateRequestRoute(method, policyPath, routePath string, indexed bool) AuthorizationEvaluation {
 	if s == nil || s.model == nil {
 		return AuthorizationEvaluation{Reason: DecisionNoMatch}
 	}
 	return s.model.AuthorizeWithFilterWithOptions(EvalInput{
-		Method:              method,
-		Path:                requestPath,
-		RoutePath:           requestPath,
-		Claims:              s.claims,
-		Globals:             s.globals,
-		omitResponseFilters: s.omitResponseFilters,
+		Method: method, Path: policyPath, RoutePath: routePath, indexIdentifierRules: indexed,
+		Claims: s.claims, Globals: s.globals, omitResponseFilters: s.omitResponseFilters,
 	}, s.options)
 }
 
@@ -260,33 +264,26 @@ func (s *AuthorizationSession) semanticReadView(
 	resource SemanticResourceKind,
 	outerResource SemanticResourceKind,
 ) SemanticAccessView {
-	resolver := func(attribute grammar.AttributeValue) any {
-		return resolveAttributeValue(attribute, s.claims, s.globals)
+	evaluation := ruleEvaluation{
+		resolve: func(attribute grammar.AttributeValue) any {
+			return resolveAttributeValue(attribute, s.claims, s.globals)
+		},
+		options:     s.options,
+		omitFilters: s.omitResponseFilters,
 	}
 	var alternatives []CompiledGrantAlternative
 	for _, compiledRule := range s.model.semanticReadRules[resource] {
 		rule := s.model.rules[compiledRule.ruleIndex]
-		if rule.acl.ACCESS == grammar.ACLACCESSDISABLED ||
-			!ruleAllowsRight(rule.acl.RIGHTS, grammar.RightsEnumREAD) ||
-			!attributesSatisfiedAll(rule.attrs, s.claims) ||
-			rule.lexpr == nil {
+		if rule.lexpr == nil || !rule.eligible([]grammar.RightsEnum{grammar.RightsEnumREAD}, s.claims) {
 			continue
 		}
-		formula, decision := rule.lexpr.SimplifyForBackendFilterWithOptions(resolver, s.options)
-		if decision == grammar.SimplifyFalse || decision == grammar.SimplifyIndeterminate {
-			continue
-		}
-		filters := simplifyRuleFragmentFilters(rule.filterList, resolver, s.options, s.omitResponseFilters)
 		coverages := semanticCoveragesForOuter(compiledRule.coverages, outerResource)
 		if len(coverages) == 0 {
 			continue
 		}
-		alternatives = append(alternatives, CompiledGrantAlternative{
-			ruleID:    rule.id,
-			formula:   formula,
-			filters:   filters,
-			coverages: coverages,
-		})
+		if grant, allowed := evaluation.grant(rule, rule.lexpr, coverages); allowed {
+			alternatives = append(alternatives, grant)
+		}
 	}
 	if len(alternatives) == 0 {
 		return SemanticAccessView{resource: resource, decision: AccessViewDenied}

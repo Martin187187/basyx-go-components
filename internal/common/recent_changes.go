@@ -50,12 +50,17 @@ func RecentChangeTimestamps(administration types.IAdministrativeInformation) (st
 		return "", "", false
 	}
 
-	createdAt, ok := validAdministrationTimestamp(administration.CreatedAt())
+	return RecentChangeTimestampsFromFields(administration.CreatedAt(), administration.UpdatedAt())
+}
+
+// RecentChangeTimestampsFromFields validates the projected timestamps without hydrating a resource.
+func RecentChangeTimestampsFromFields(created, updated *string) (string, string, bool) {
+	createdAt, ok := validAdministrationTimestamp(created)
 	if !ok {
 		return "", "", false
 	}
 
-	updatedAt, ok := validAdministrationTimestamp(administration.UpdatedAt())
+	updatedAt, ok := validAdministrationTimestamp(updated)
 	if !ok {
 		return "", "", false
 	}

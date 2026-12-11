@@ -341,17 +341,16 @@ func buildSubmodelElementCollection() (types.ISubmodelElement, error) {
 // buildProperty constructs a Property SubmodelElement from the database row,
 // including parsing the value and building the associated value reference.
 func buildProperty(smeRow model.SubmodelElementRow, refBuilderMap map[int64]*ReferenceBuilder, refMutex *sync.RWMutex) (types.ISubmodelElement, error) {
-	// If no value data, return a Property with default valueType
-	if smeRow.Value == nil {
-		return types.NewProperty(types.DataTypeDefXSDString), nil
+	valueRow := smeRow.PropertyValue
+	if valueRow == nil {
+		if smeRow.Value == nil {
+			return types.NewProperty(types.DataTypeDefXSDString), nil
+		}
+		valueRow = &model.PropertyValueRow{}
+		if err := json.Unmarshal(*smeRow.Value, valueRow); err != nil {
+			return nil, err
+		}
 	}
-
-	var valueRow model.PropertyValueRow
-	err := json.Unmarshal(*smeRow.Value, &valueRow)
-	if err != nil {
-		return nil, err
-	}
-
 	valueID, err := getSingleReference(&valueRow.ValueID, &valueRow.ValueIDReferred, refBuilderMap, refMutex)
 	if err != nil {
 		return nil, err
@@ -502,7 +501,7 @@ func buildOperation(smeRow model.SubmodelElementRow) (types.ISubmodelElement, er
 // getSingleReference parses a single reference from JSON data and builds it using the reference builders.
 // Returns the first reference if available, or nil.
 func getSingleReference(reference *json.RawMessage, referredReference *json.RawMessage, refBuilderMap map[int64]*ReferenceBuilder, refMutex *sync.RWMutex) (types.IReference, error) {
-	if reference == nil {
+	if reference == nil || bytes.Equal(*reference, []byte("[]")) {
 		return nil, nil
 	}
 

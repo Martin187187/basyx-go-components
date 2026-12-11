@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +36,7 @@ import (
 	gen "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 	persistencepostgresql "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence"
 	submodelelements "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/submodelElements"
 	openapi "github.com/eclipse-basyx/basyx-go-components/pkg/submodelrepositoryapi"
@@ -71,7 +73,17 @@ const (
 
 // NewAsyncJobManager creates the persistent delegated-operation handle manager.
 func NewAsyncJobManager(ctx context.Context, db *sql.DB) (*asyncjob.Manager, error) {
-	return asyncjob.NewPostgresManager(ctx, db, "SMREPO-ASYNC", parseDelegationAsyncTTL())
+	return asyncjob.NewPostgresManager(ctx, db, asyncjob.DelegatedOperationJobs, parseDelegationAsyncTTL())
+}
+
+// NewProtectedAsyncJobManager starts the scoped queue on a protected operation writer.
+func NewProtectedAsyncJobManager(ctx context.Context, backend *persistencepostgresql.SubmodelDatabase) (*asyncjob.Manager, error) {
+	return backend.ProtectedDelegatedOperationJobs(ctx, parseDelegationAsyncTTL(), maximumConcurrentDelegations)
+}
+
+// NewPassiveAsyncJobManager creates the inert database binding for a process that does not expose asynchronous operations.
+func NewPassiveAsyncJobManager(ctx context.Context, db *sql.DB) (*asyncjob.Manager, error) {
+	return asyncjob.NewPassivePostgresManager(ctx, db, asyncjob.DelegatedOperationJobs, parseDelegationAsyncTTL())
 }
 
 // NewSubmodelRepositoryAPIAPIService creates a default api service
@@ -159,6 +171,8 @@ func newPostSubmodelElementByPathErrorResponse(err error) gen.ImplResponse {
 		return newAPIErrorResponse(err, http.StatusConflict, operation, "Conflict")
 	case common.IsErrBadRequest(err):
 		return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
+	case common.IsErrServiceUnavailable(err):
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProtectedCreate")
 	default:
 		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "AddSubmodelElementWithPath")
 	}
@@ -410,21 +424,6 @@ type submodelElementMetadataPageResult struct {
 	Result         []map[string]any              `json:"result,omitempty"`
 }
 
-func toSubmodelElementMetadata(element types.ISubmodelElement) (map[string]any, error) {
-	jsonElement, err := jsonization.ToJsonable(element)
-	if err != nil {
-		return nil, err
-	}
-
-	modelType, _ := jsonElement["modelType"].(string)
-	for field := range jsonElement {
-		if !common.IsSubmodelElementMetadataField(modelType, field) {
-			delete(jsonElement, field)
-		}
-	}
-	return jsonElement, nil
-}
-
 // GetAllSubmodels retrieves all submodels from the repository with optional filtering and pagination.
 // It supports filtering by idShort and provides pagination through cursor-based navigation.
 //
@@ -465,17 +464,17 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodels(
 	if extentErr != nil {
 		return newAPIErrorResponse(extentErr, http.StatusBadRequest, operation, "InvalidExtentParameter"), nil
 	}
-	ctx, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
+	ctx, decodedSemanticID, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
 	if selectorFailure != nil {
 		return *selectorFailure, selectorErr
 	}
 
-	sms, nextCursor, err := s.submodelBackend.GetSubmodelsWithElementsByListFilters(
+	sms, nextCursor, err := s.submodelBackend.GetFullSubmodelPage(
 		ctx,
 		limit,
 		decodedCursor,
-		"",
-		"",
+		idShort,
+		decodedSemanticID,
 		createdFrom,
 		updatedFrom,
 		level,
@@ -529,32 +528,43 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelByID(
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
 	}
 
-	if !isLevelValid(level) {
-		return newAPIErrorResponse(errors.New("invalid level parameter"), http.StatusBadRequest, operation, "InvalidLevelParameter"), nil
-	}
-	normalizedExtent, extentErr := normalizeExtent(extent)
-	if extentErr != nil {
-		return newAPIErrorResponse(extentErr, http.StatusBadRequest, operation, "InvalidExtentParameter"), nil
+	includeBlob, invalid, ok := SubmodelReadModifiers(level, extent)
+	if !ok {
+		return invalid, nil
 	}
 
-	sm, err := s.submodelBackend.GetSubmodelByID(ctx, string(decodedSubmodelIdentifier), level, false, normalizedExtent == extentWithBlobValue)
+	sm, err := s.submodelBackend.GetSubmodelByID(ctx, string(decodedSubmodelIdentifier), level, false, includeBlob)
+	return SubmodelReadResponse(ctx, sm, err), nil
+}
+
+// SubmodelReadModifiers preserves the public full-Submodel modifier validation.
+func SubmodelReadModifiers(level, extent string) (bool, gen.ImplResponse, bool) {
+	return submodelProjectionModifiers("GetSubmodelByID", level, extent)
+}
+
+// SubmodelReadResponse converts one authorized full Submodel to its public representation.
+func SubmodelReadResponse(ctx context.Context, sm types.ISubmodel, err error) gen.ImplResponse {
+	const operation = "GetSubmodelByID"
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
-		}
-		if common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
-		}
-		slog.ErrorContext(ctx, "submodel retrieval failed", "error.code", "SMREPO-GETSUBMODEL-GETBYID", "error", err)
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelByID"), nil
+		return submodelPointReadError(err, operation)
 	}
 	jsonSubmodel, err := jsonization.ToJsonable(sm)
 	if err != nil {
 		slog.ErrorContext(ctx, "submodel response conversion failed", "error.code", "SMREPO-GETSUBMODEL-TOJSONABLE", "error", err)
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "ToJsonable"), nil
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "ToJsonable")
 	}
 	deleteSubmodelElementsIfEmpty(jsonSubmodel)
-	return gen.Response(200, jsonSubmodel), nil
+	return gen.Response(http.StatusOK, jsonSubmodel)
+}
+
+func submodelPointReadError(err error, operation string) gen.ImplResponse {
+	if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
+		return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")
+	}
+	if common.IsErrServiceUnavailable(err) {
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProjectionUnavailable")
+	}
+	return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelByID")
 }
 
 // GetAllSubmodelsRecentChanges returns changed Submodels.
@@ -573,14 +583,23 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelsRecentChanges(
 	if decodeErr != nil {
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "BadCursor"), nil
 	}
-	ctx, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
-	if selectorFailure != nil {
-		return *selectorFailure, selectorErr
+	decodedSemanticID, decodeErr := decodeOptionalSemanticID(semanticID)
+	if decodeErr != nil {
+		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "BadSemanticID"), nil
 	}
-
 	normalizedLimit, err := common.NormalizeRecentChangesLimit(limit)
 	if err != nil {
 		return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+	}
+
+	if s.submodelBackend.UsesProtectedReader() {
+		return s.getProtectedSubmodelRecentChanges(ctx, normalizedLimit, decodedCursor, dbpolicy.SubmodelPageOptions{
+			IDShort: idShort, SemanticID: decodedSemanticID, CreatedFrom: createdFrom, UpdatedFrom: updatedFrom,
+		}), nil
+	}
+	ctx, selectorErr := withAuthorizedSubmodelListSelectors(ctx, idShort, decodedSemanticID)
+	if selectorErr != nil {
+		return newAPIErrorResponse(selectorErr, http.StatusInternalServerError, operation, "BuildAuthorizedSelectors"), selectorErr
 	}
 
 	submodels, nextCursor, err := s.submodelBackend.GetSubmodelsByListFilters(ctx, normalizedLimit, decodedCursor, "", "", createdFrom, updatedFrom)
@@ -631,6 +650,35 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelsRecentChanges(
 	}), nil
 }
 
+func (s *SubmodelRepositoryAPIAPIService) getProtectedSubmodelRecentChanges(ctx context.Context, limit int32, cursor string, options dbpolicy.SubmodelPageOptions) gen.ImplResponse {
+	const operation = "GetAllSubmodelsRecentChanges"
+	records, nextCursor, err := s.submodelBackend.ProjectSubmodelRecentChanges(ctx, limit, cursor, options)
+	if common.IsErrServiceUnavailable(err) {
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProjectionUnavailable")
+	}
+	if err != nil {
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodels")
+	}
+	changes := make([]gen.SubmodelRecentChange, 0, len(records))
+	for _, record := range records {
+		semanticID, err := gen.JsonableReference(record.SemanticID)
+		if err != nil {
+			return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "SemanticIdToJsonable")
+		}
+		supplemental, err := gen.JsonableReferences(record.SupplementalSemanticIDs)
+		if err != nil {
+			return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "SupplementalSemanticIdsToJsonable")
+		}
+		changes = append(changes, gen.SubmodelRecentChange{
+			RecentChange: gen.RecentChange{CreatedAt: record.CreatedAt, UpdatedAt: record.UpdatedAt},
+			Id:           record.Identifier, SemanticId: semanticID, SupplementalSemanticIds: supplemental,
+		})
+	}
+	return gen.Response(http.StatusOK, gen.GetAllSubmodelsRecentChangesResult{
+		PagingMetadata: common.APIPagingMetadata(nextCursor), Result: changes,
+	})
+}
+
 // GetAllSubmodelRecentChanges is kept for compatibility with older generated code.
 func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelRecentChanges(
 	ctx context.Context,
@@ -669,6 +717,9 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelByIdAndDate(
 	if err != nil {
 		if common.IsErrNotFound(err) || errors.Is(err, sql.ErrNoRows) {
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
+		}
+		if s.submodelBackend.UsesProtectedReader() && common.IsErrDenied(err) {
+			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Forbidden"), nil
 		}
 		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelByIDAndDate"), nil
 	}
@@ -762,6 +813,9 @@ func (s *SubmodelRepositoryAPIAPIService) DeleteSubmodelByID(
 
 	err := s.submodelBackend.DeleteSubmodel(ctx, decodedSubmodelIdentifier)
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "DeleteSubmodel"), nil
+		}
 		if common.IsErrDenied(err) {
 			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
 		}
@@ -820,19 +874,7 @@ func (s *SubmodelRepositoryAPIAPIService) PostSubmodel(
 	return gen.Response(201, submodelJsonable), nil
 }
 
-// GetAllSubmodelsMetadata retrieves metadata attributes of all submodels.
-// This method is currently not implemented and returns a not implemented error.
-//
-// Parameters:
-//   - ctx: Request context (currently unused)
-//   - semanticID: Semantic identifier for filtering
-//   - idShort: Short identifier for filtering
-//   - limit: Maximum number of results
-//   - cursor: Pagination cursor
-//
-// Returns:
-//   - gen.ImplResponse: Response with submodel metadata (when implemented)
-//   - error: Currently returns "not implemented" error
+// GetAllSubmodelsMetadata returns an authorized page of Submodel metadata.
 func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelsMetadata(
 	ctx context.Context,
 	semanticID string,
@@ -846,13 +888,16 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelsMetadata(
 
 	const operation = "GetAllSubmodelsMetadata"
 
-	ctx, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
+	ctx, decodedSemanticID, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
 	if selectorFailure != nil {
 		return *selectorFailure, selectorErr
 	}
 
-	submodels, nextCursor, err := s.submodelBackend.GetSubmodelsByListFilters(ctx, limit, decodedCursor, "", "", time.Time{}, time.Time{})
+	submodels, nextCursor, err := s.submodelBackend.GetSubmodelMetadataPage(ctx, limit, decodedCursor, idShort, decodedSemanticID)
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "ProjectionUnavailable"), nil
+		}
 		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodels"), nil
 	}
 
@@ -897,9 +942,21 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelsValueOnly(ctx context.C
 		return newAPIErrorResponse(extentErr, http.StatusBadRequest, operation, "InvalidExtentParameter"), nil
 	}
 
-	ctx, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
+	ctx, decodedSemanticID, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
 	if selectorFailure != nil {
 		return *selectorFailure, selectorErr
+	}
+
+	if s.submodelBackend.UsesProtectedReader() {
+		options := dbpolicy.SubmodelPageOptions{IDShort: idShort, SemanticID: decodedSemanticID, Level: level, WithBlobValue: normalizedExtent == extentWithBlobValue}
+		values, next, err := s.submodelBackend.GetProtectedSubmodelValues(ctx, limit, decodedCursor, options)
+		if err != nil {
+			if common.IsErrServiceUnavailable(err) {
+				return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProjectionUnavailable"), nil
+			}
+			return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodels"), nil
+		}
+		return submodelValuePageResponse(values, next), nil
 	}
 
 	sms, nextCursor, err := s.submodelBackend.GetSubmodelsWithElementsByListFilters(
@@ -926,12 +983,11 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelsValueOnly(ctx context.C
 		valueOnlyResults[index] = submodelValueToAnyMap(valueOnly)
 	}
 
-	res := gen.GetSubmodelsValueResult{
-		PagingMetadata: common.APIPagingMetadata(nextCursor),
-		Result:         valueOnlyResults,
-	}
+	return submodelValuePageResponse(valueOnlyResults, nextCursor), nil
+}
 
-	return gen.Response(http.StatusOK, res), nil
+func submodelValuePageResponse(values []map[string]any, cursor string) gen.ImplResponse {
+	return gen.Response(http.StatusOK, gen.GetSubmodelsValueResult{PagingMetadata: common.APIPagingMetadata(cursor), Result: values})
 }
 
 // GetAllSubmodelsReference - Returns the References for all Submodels
@@ -946,13 +1002,16 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelsReference(ctx context.C
 	_ = level
 	const operation = "GetAllSubmodelsReference"
 
-	ctx, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
+	ctx, decodedSemanticID, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
 	if selectorFailure != nil {
 		return *selectorFailure, selectorErr
 	}
 
-	references, nextCursor, err := s.submodelBackend.GetSubmodelReferences(ctx, limit, decodedCursor, "", "")
+	references, nextCursor, err := s.submodelBackend.GetSubmodelReferencePage(ctx, limit, decodedCursor, idShort, decodedSemanticID)
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "ProjectionUnavailable"), nil
+		}
 		if common.IsErrBadRequest(err) {
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
 		}
@@ -998,7 +1057,7 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelsPath(
 		return newAPIErrorResponse(errors.New("invalid level parameter"), http.StatusBadRequest, operation, "InvalidLevelParameter"), nil
 	}
 
-	ctx, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
+	ctx, decodedSemanticID, selectorFailure, selectorErr := prepareSubmodelListSelectors(ctx, idShort, semanticID, operation)
 	if selectorFailure != nil {
 		return *selectorFailure, selectorErr
 	}
@@ -1008,21 +1067,14 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelsPath(
 		return newAPIErrorResponse(cursorErr, http.StatusBadRequest, operation, "BadCursor"), nil
 	}
 
-	effectiveLimit := int(limit)
-	if effectiveLimit == 0 {
-		effectiveLimit = int(common.DefaultPageLimit(ctx))
+	if limit == 0 {
+		limit = common.DefaultPageLimit(ctx)
 	}
-
-	page, err := s.submodelBackend.GetAllSubmodelPathsPage(
-		ctx,
-		effectiveLimit,
-		cursorState.SubmodelCursor,
-		cursorState.PathCursor,
-		"",
-		"",
-		level,
-	)
+	page, err := s.submodelBackend.GetSubmodelPathPage(ctx, limit, cursorState.SubmodelCursor, cursorState.PathCursor, idShort, decodedSemanticID, level)
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "ProjectionUnavailable"), nil
+		}
 		if common.IsErrBadRequest(err) {
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
 		}
@@ -1066,19 +1118,20 @@ func (s *SubmodelRepositoryAPIAPIService) PutSubmodelByID(ctx context.Context, s
 
 	putResult, err := s.submodelBackend.PutSubmodelWithResult(ctx, decodedIdentifier, submodel)
 	if err != nil {
-		if common.IsErrDenied(err) {
+		switch {
+		case s.submodelBackend.UsesProtectedWriter() && common.IsErrServiceUnavailable(err):
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "UnqualifiedReplacement"), nil
+		case common.IsErrDenied(err):
 			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
-		}
-		if common.IsErrBadRequest(err) {
+		case common.IsErrBadRequest(err):
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
-		}
-		if common.IsErrConflict(err) {
+		case common.IsErrConflict(err):
 			return newAPIErrorResponse(err, http.StatusConflict, operation, "Conflict"), nil
-		}
-		if common.IsErrNotFound(err) {
+		case common.IsErrNotFound(err):
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
+		default:
+			return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "InternalServerError"), nil
 		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "InternalServerError"), nil
 	}
 
 	if putResult.IsUpdate {
@@ -1119,6 +1172,17 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelByID(ctx context.Context,
 		return newAPIErrorResponse(patchJSONErr, http.StatusBadRequest, operation, "InvalidSubmodelData"), nil
 	}
 
+	if s.submodelBackend.UsesProtectedWriter() {
+		patchJSON["id"] = decodedIdentifier
+		err := s.submodelBackend.PatchProtectedSubmodelMetadata(ctx, decodedIdentifier, patchJSON)
+		return protectedFullSubmodelPatchResponse(decodedIdentifier, err)
+	}
+
+	return s.patchLegacySubmodelDocument(ctx, decodedIdentifier, patchJSON)
+}
+
+func (s *SubmodelRepositoryAPIAPIService) patchLegacySubmodelDocument(ctx context.Context, decodedIdentifier string, patchJSON map[string]any) (gen.ImplResponse, error) {
+	const operation = "PatchSubmodelByID"
 	_, patchIncludesSubmodelElements := patchJSON["submodelElements"]
 
 	mergeCtx, filterErr := auth.ContextWithoutFragmentFilters(ctx)
@@ -1165,17 +1229,36 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelByID(ctx context.Context,
 		err = s.submodelBackend.PatchSubmodelMetadata(ctx, decodedIdentifier, mergedSubmodel)
 	}
 	if err != nil {
-		if common.IsErrBadRequest(err) {
+		switch {
+		case common.IsErrBadRequest(err):
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
-		}
-		if common.IsErrNotFound(err) {
+		case common.IsErrNotFound(err):
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
-		}
 
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "InternalServerError"), nil
+		default:
+			return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "InternalServerError"), nil
+		}
 	}
 
 	return gen.Response(http.StatusNoContent, nil), nil
+}
+
+func protectedFullSubmodelPatchResponse(identifier string, err error) (gen.ImplResponse, error) {
+	const operation = "PatchSubmodelByID"
+	switch {
+	case err == nil:
+		return gen.Response(http.StatusNoContent, nil), nil
+	case dbpolicy.LinkedSubmodelWriteFailure(err) != "":
+		return gen.ImplResponse{}, err
+	case common.IsErrNotFound(err):
+		return newAPIErrorResponse(common.NewErrNotFound(identifier), http.StatusNotFound, operation, "SubmodelNotFound"), nil
+	case common.IsErrBadRequest(err):
+		return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+	case common.IsErrServiceUnavailable(err):
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProtectedPatch"), nil
+	default:
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "InternalServerError"), nil
+	}
 }
 
 // GetSubmodelByIDMetadata - Returns the metadata attributes of a specific Submodel
@@ -1190,22 +1273,31 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelByIDMetadata(ctx context.Co
 	}
 
 	sm, err := s.submodelBackend.GetSubmodelByID(ctx, string(decodedSubmodelIdentifier), "", true, true)
+	return SubmodelMetadataResponse(sm, err), nil
+}
+
+// SubmodelMetadataResponse formats direct and Shell-linked metadata with the same public errors and SDK serializer.
+func SubmodelMetadataResponse(sm types.ISubmodel, err error) gen.ImplResponse {
+	const operation = "GetSubmodelByIDMetadata"
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProtectedRead")
+		}
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
+			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")
 		}
 
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelByID"), nil
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelByID")
 	}
 
 	jsonSubmodel, err := jsonization.ToJsonable(sm)
 	if err != nil {
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "ToJsonable"), nil
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "ToJsonable")
 	}
 
 	delete(jsonSubmodel, "submodelElements")
 
-	return gen.Response(http.StatusOK, jsonSubmodel), nil
+	return gen.Response(http.StatusOK, jsonSubmodel)
 }
 
 // PatchSubmodelByIDMetadata - Updates the metadata attributes of an existing Submodel
@@ -1235,6 +1327,13 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelByIDMetadata(ctx context.
 		return newAPIErrorResponse(errors.New("modelType for Submodel metadata must be 'Submodel'"), http.StatusBadRequest, operation, "InvalidSubmodelMetadata"), nil
 	}
 	patchJSON["id"] = decodedIdentifier
+	if s.submodelBackend.UsesProtectedWriter() {
+		err := s.submodelBackend.PatchProtectedSubmodelMetadata(ctx, decodedIdentifier, patchJSON)
+		if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+			return gen.ImplResponse{}, err
+		}
+		return protectedSubmodelMetadataResponse(decodedIdentifier, err), nil
+	}
 
 	metadataCtx, filterErr := auth.ContextWithoutFragmentFilters(ctx)
 	if filterErr != nil {
@@ -1276,6 +1375,24 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelByIDMetadata(ctx context.
 	return gen.Response(http.StatusNoContent, nil), nil
 }
 
+func protectedSubmodelMetadataResponse(id string, err error) gen.ImplResponse {
+	const operation = "PatchSubmodelByIDMetadata"
+	switch {
+	case err == nil:
+		return gen.Response(http.StatusNoContent, nil)
+	case common.IsErrBadRequest(err):
+		return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
+	case common.IsErrNotFound(err):
+		return newAPIErrorResponse(common.NewErrNotFound(id), http.StatusNotFound, operation, "SubmodelNotFound")
+	case common.IsErrDenied(err):
+		return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied")
+	case common.IsErrServiceUnavailable(err):
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProtectedPatch")
+	default:
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "PatchSubmodelMetadata")
+	}
+}
+
 // GetSubmodelByIDValueOnly - Returns a specific Submodel in the ValueOnly representation
 //
 //nolint:revive
@@ -1287,15 +1404,16 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelByIDValueOnly(ctx context.C
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
 	}
 
-	if !isLevelValid(level) {
-		return newAPIErrorResponse(errors.New("invalid level parameter"), http.StatusBadRequest, operation, "InvalidLevelParameter"), nil
-	}
-	normalizedExtent, extentErr := normalizeExtent(extent)
-	if extentErr != nil {
-		return newAPIErrorResponse(extentErr, http.StatusBadRequest, operation, "InvalidExtentParameter"), nil
+	includeBlob, invalid, ok := SubmodelValueModifiers(level, extent)
+	if !ok {
+		return invalid, nil
 	}
 
-	sm, err := s.submodelBackend.GetSubmodelByID(ctx, string(decodedSubmodelIdentifier), level, false, normalizedExtent == extentWithBlobValue)
+	if s.submodelBackend.UsesProtectedReader() {
+		value, err := s.submodelBackend.GetProtectedSubmodelValue(ctx, decodedSubmodelIdentifier, level, includeBlob)
+		return SubmodelValueResponse(value, err), nil
+	}
+	sm, err := s.submodelBackend.GetSubmodelByID(ctx, string(decodedSubmodelIdentifier), level, false, includeBlob)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
@@ -1308,6 +1426,30 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelByIDValueOnly(ctx context.C
 	}
 
 	return gen.Response(http.StatusOK, valueOnly), nil
+}
+
+// SubmodelValueModifiers validates the public depth and extent before a value is projected.
+func SubmodelValueModifiers(level, extent string) (bool, gen.ImplResponse, bool) {
+	return submodelProjectionModifiers("GetSubmodelByIDValueOnly", level, extent)
+}
+
+func submodelProjectionModifiers(operation, level, extent string) (bool, gen.ImplResponse, bool) {
+	if !isLevelValid(level) {
+		return false, newAPIErrorResponse(errors.New("invalid level parameter"), http.StatusBadRequest, operation, "InvalidLevelParameter"), false
+	}
+	normalized, err := normalizeExtent(extent)
+	if err != nil {
+		return false, newAPIErrorResponse(err, http.StatusBadRequest, operation, "InvalidExtentParameter"), false
+	}
+	return normalized == extentWithBlobValue, gen.ImplResponse{}, true
+}
+
+// SubmodelValueResponse formats a single authorized value or the normal addressed-read error.
+func SubmodelValueResponse(value map[string]any, err error) gen.ImplResponse {
+	if err != nil {
+		return submodelPointReadError(err, "GetSubmodelByIDValueOnly")
+	}
+	return gen.Response(http.StatusOK, value)
 }
 
 // PatchSubmodelByIDValueOnly - Updates the values of an existing Submodel
@@ -1324,8 +1466,14 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelByIDValueOnly(ctx context
 
 	err = s.submodelBackend.UpdateSubmodelValueOnly(ctx, string(decodedIdentifier), body)
 	if err != nil {
+		if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+			return gen.ImplResponse{}, err
+		}
 		if common.IsErrDenied(err) {
 			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
+		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "UnqualifiedValueUpdate"), nil
 		}
 		if common.IsErrBadRequest(err) {
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
@@ -1350,23 +1498,31 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelByIDReference(ctx context.C
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
 	}
 
-	reference, err := s.submodelBackend.GetSubmodelReference(ctx, decodedSubmodelIdentifier)
+	return SubmodelReferenceResponse(s.submodelBackend.GetSubmodelReference(ctx, decodedSubmodelIdentifier)), nil
+}
+
+// SubmodelReferenceResponse formats the same reference or error for direct and Shell-linked reads.
+func SubmodelReferenceResponse(reference types.IReference, err error) gen.ImplResponse {
+	const operation = "GetSubmodelByIDReference"
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "GetSubmodelReference")
+		}
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
+			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")
 		}
 		if common.IsErrBadRequest(err) {
-			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
 		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelReference"), nil
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelReference")
 	}
 
 	jsonableRef, convErr := jsonization.ToJsonable(reference)
 	if convErr != nil {
-		return newAPIErrorResponse(convErr, http.StatusInternalServerError, operation, "ToJsonable"), nil
+		return newAPIErrorResponse(convErr, http.StatusInternalServerError, operation, "ToJsonable")
 	}
 
-	return gen.Response(http.StatusOK, jsonableRef), nil
+	return gen.Response(http.StatusOK, jsonableRef)
 }
 
 // GetSubmodelByIDPath - Returns a specific Submodel in the Path notation
@@ -1381,21 +1537,34 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelByIDPath(ctx context.Contex
 	}
 
 	if !isLevelValid(level) {
-		return newAPIErrorResponse(errors.New("invalid level parameter"), http.StatusBadRequest, operation, "InvalidLevelParameter"), nil
+		return InvalidSubmodelPathLevel(), nil
 	}
 
-	paths, err := s.submodelBackend.GetSubmodelElementPaths(ctx, decodedSubmodelIdentifier, level)
+	return SubmodelPathResponse(s.submodelBackend.GetSubmodelElementPaths(ctx, decodedSubmodelIdentifier, level)), nil
+}
+
+// InvalidSubmodelPathLevel preserves the public error for an unsupported depth.
+func InvalidSubmodelPathLevel() gen.ImplResponse {
+	return newAPIErrorResponse(errors.New("invalid level parameter"), http.StatusBadRequest, "GetSubmodelByIDPath", "InvalidLevelParameter")
+}
+
+// SubmodelPathResponse formats an addressed Submodel path projection.
+func SubmodelPathResponse(paths []string, err error) gen.ImplResponse {
+	const operation = "GetSubmodelByIDPath"
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "ProjectionUnavailable")
+		}
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
+			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")
 		}
 		if common.IsErrBadRequest(err) {
-			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
 		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElementPaths"), nil
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElementPaths")
 	}
 
-	return gen.Response(http.StatusOK, paths), nil
+	return gen.Response(http.StatusOK, paths)
 }
 
 // GetAllSubmodelElements retrieves all submodel elements from a specific submodel including their hierarchy.
@@ -1431,30 +1600,52 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElements(ctx context.Con
 		limitPtr = &parsedLimit
 	}
 
-	if !isLevelValid(level) {
-		return newAPIErrorResponse(errors.New("invalid level parameter"), http.StatusBadRequest, operation, "InvalidLevelParameter"), nil
+	withBlob, response, ok := ElementTreePageModifiers(false, level, extent)
+	if !ok {
+		return response, nil
 	}
-	normalizedExtent, extentErr := normalizeExtent(extent)
-	if extentErr != nil {
-		return newAPIErrorResponse(extentErr, http.StatusBadRequest, operation, "InvalidExtentParameter"), nil
-	}
+	elements, nextCursor, err := s.submodelBackend.GetSubmodelElements(ctx, decodedSubmodelIdentifier, limitPtr, decodedCursor, withBlob, level)
+	return ElementFullPageResponse(elements, nextCursor, err), nil
+}
 
-	elements, nextCursor, err := s.submodelBackend.GetSubmodelElements(ctx, string(decodedSubmodelIdentifier), limitPtr, decodedCursor, normalizedExtent == extentWithBlobValue, level)
+// ElementTreePageModifiers validates public modifiers for the full and value element pages.
+func ElementTreePageModifiers(valueOnly bool, level, extent string) (bool, gen.ImplResponse, bool) {
+	operation := "GetAllSubmodelElements"
+	levelErr := validateLevel(level)
+	if valueOnly {
+		operation = "GetAllSubmodelElementsValueOnlySubmodelRepo"
+	} else if levelErr != nil {
+		levelErr = errors.New("invalid level parameter")
+	}
+	if levelErr != nil {
+		return false, newAPIErrorResponse(levelErr, http.StatusBadRequest, operation, "InvalidLevelParameter"), false
+	}
+	normalizedExtent, err := normalizeExtent(extent)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
-		}
-		if common.IsErrBadRequest(err) {
-			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
-		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElements"), nil
+		return false, newAPIErrorResponse(err, http.StatusBadRequest, operation, "InvalidExtentParameter"), false
+	}
+	return normalizedExtent == extentWithBlobValue, gen.ImplResponse{}, true
+}
+
+// ElementFullPageResponse formats the same page shape on direct and Shell-linked reads.
+func ElementFullPageResponse(elements []types.ISubmodelElement, nextCursor string, err error) gen.ImplResponse {
+	const operation = "GetAllSubmodelElements"
+	switch {
+	case common.IsErrServiceUnavailable(err):
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "GetSubmodelElements")
+	case errors.Is(err, sql.ErrNoRows), common.IsErrNotFound(err):
+		return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")
+	case common.IsErrBadRequest(err):
+		return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
+	case err != nil:
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElements")
 	}
 
 	converted := make([]map[string]any, 0, len(elements))
 	for _, element := range elements {
 		jsonSubmodelElement, convErr := jsonization.ToJsonable(element)
 		if convErr != nil {
-			return newAPIErrorResponse(convErr, http.StatusInternalServerError, operation, "ToJsonable"), nil
+			return newAPIErrorResponse(convErr, http.StatusInternalServerError, operation, "ToJsonable")
 		}
 		converted = append(converted, jsonSubmodelElement)
 	}
@@ -1464,7 +1655,7 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElements(ctx context.Con
 		Result:         converted,
 	}
 
-	return gen.Response(http.StatusOK, res), nil
+	return gen.Response(http.StatusOK, res)
 }
 
 // PostSubmodelElementSubmodelRepo creates a new submodel element within a specified submodel.
@@ -1487,19 +1678,22 @@ func (s *SubmodelRepositoryAPIAPIService) PostSubmodelElementSubmodelRepo(ctx co
 	}
 
 	if err := s.submodelBackend.AddSubmodelElement(ctx, decodedSubmodelIdentifier, submodelElement); err != nil {
-		if common.IsErrDenied(err) {
+		switch {
+		case dbpolicy.LinkedSubmodelWriteFailure(err) != "":
+			return gen.ImplResponse{}, err
+		case common.IsErrServiceUnavailable(err):
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "Unqualified"), nil
+		case common.IsErrDenied(err):
 			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
-		}
-		if common.IsErrNotFound(err) || errors.Is(err, sql.ErrNoRows) {
+		case common.IsErrNotFound(err) || errors.Is(err, sql.ErrNoRows):
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
-		}
-		if common.IsErrConflict(err) {
+		case common.IsErrConflict(err):
 			return newAPIErrorResponse(err, http.StatusConflict, operation, "Conflict"), nil
-		}
-		if common.IsErrBadRequest(err) {
+		case common.IsErrBadRequest(err):
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+		default:
+			return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "AddSubmodelElement"), nil
 		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "AddSubmodelElement"), nil
 	}
 
 	jsonSubmodelElement, jsonErr := jsonization.ToJsonable(submodelElement)
@@ -1527,24 +1721,28 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElementsMetadataSubmodel
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
 	}
 
-	elements, nextCursor, err := s.submodelBackend.GetSubmodelElementsWithoutChildren(ctx, decodedSubmodelIdentifier, buildLimitPtr(limit), decodedCursor)
+	metadataResult, nextCursor, err := s.submodelBackend.GetSubmodelElementsMetadataPage(ctx, decodedSubmodelIdentifier, buildLimitPtr(limit), decodedCursor)
+	return ElementMetadataPageResponse(metadataResult, nextCursor, err), nil
+}
+
+// ElementMetadataPageResponse formats authorized top-level element metadata.
+func ElementMetadataPageResponse(metadataResult []map[string]any, nextCursor string, err error) gen.ImplResponse {
+	const operation = "GetAllSubmodelElementsMetadataSubmodelRepo"
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "ProjectionUnavailable")
+		}
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
+			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")
 		}
 		if common.IsErrBadRequest(err) {
-			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
 		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElements"), nil
-	}
-
-	metadataResult := make([]map[string]any, 0, len(elements))
-	for _, element := range elements {
-		metadata, conversionErr := toSubmodelElementMetadata(element)
-		if conversionErr != nil {
-			return newAPIErrorResponse(conversionErr, http.StatusInternalServerError, operation, "ToSubmodelElementMetadata"), nil
+		var conversion *common.ElementMetadataConversionError
+		if errors.As(err, &conversion) {
+			return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "ToSubmodelElementMetadata")
 		}
-		metadataResult = append(metadataResult, metadata)
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElements")
 	}
 
 	res := submodelElementMetadataPageResult{
@@ -1552,7 +1750,7 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElementsMetadataSubmodel
 		Result:         metadataResult,
 	}
 
-	return gen.Response(http.StatusOK, res), nil
+	return gen.Response(http.StatusOK, res)
 }
 
 // GetAllSubmodelElementsValueOnlySubmodelRepo - Returns all submodel elements including their hierarchy in the ValueOnly representation
@@ -1570,12 +1768,13 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElementsValueOnlySubmode
 	if decodeErr != nil {
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
 	}
-	if validateErr := validateLevel(level); validateErr != nil {
-		return newAPIErrorResponse(validateErr, http.StatusBadRequest, operation, "InvalidLevelParameter"), nil
+	withBlob, response, ok := ElementTreePageModifiers(true, level, extent)
+	if !ok {
+		return response, nil
 	}
-	normalizedExtent, extentErr := normalizeExtent(extent)
-	if extentErr != nil {
-		return newAPIErrorResponse(extentErr, http.StatusBadRequest, operation, "InvalidExtentParameter"), nil
+	if s.submodelBackend.UsesProtectedReader() {
+		values, next, err := s.submodelBackend.GetProtectedElementValues(ctx, decodedSubmodelIdentifier, level, decodedCursor, limit, withBlob)
+		return ElementValuePageResponse(values, next, err), nil
 	}
 
 	var limitPtr *int
@@ -1584,7 +1783,7 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElementsValueOnlySubmode
 		limitPtr = &parsedLimit
 	}
 
-	elements, nextCursor, err := s.submodelBackend.GetSubmodelElements(ctx, string(decodedSubmodelIdentifier), limitPtr, decodedCursor, normalizedExtent == extentWithBlobValue, level)
+	elements, nextCursor, err := s.submodelBackend.GetSubmodelElements(ctx, decodedSubmodelIdentifier, limitPtr, decodedCursor, withBlob, level)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
@@ -1614,6 +1813,21 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElementsValueOnlySubmode
 	return gen.Response(http.StatusOK, res), nil
 }
 
+// ElementValuePageResponse formats a projected value page and its authorization outcome.
+func ElementValuePageResponse(values []map[string]any, next string, err error) gen.ImplResponse {
+	const operation = "GetAllSubmodelElementsValueOnlySubmodelRepo"
+	switch {
+	case err == nil:
+		return submodelValuePageResponse(values, next)
+	case common.IsErrNotFound(err):
+		return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")
+	case common.IsErrServiceUnavailable(err):
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProjectionUnavailable")
+	default:
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElements")
+	}
+}
+
 // GetAllSubmodelElementsReferenceSubmodelRepo - Returns the References of all submodel elements
 //
 //nolint:revive
@@ -1632,21 +1846,30 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElementsReferenceSubmode
 	}
 
 	references, nextCursor, err := s.submodelBackend.GetSubmodelElementReferences(ctx, decodedSubmodelIdentifier, buildLimitPtr(limit), decodedCursor)
+	return ElementReferencePageResponse(references, nextCursor, err), nil
+}
+
+// ElementReferencePageResponse formats authorized top-level element references.
+func ElementReferencePageResponse(references []types.IReference, nextCursor string, err error) gen.ImplResponse {
+	const operation = "GetAllSubmodelElementsReferenceSubmodelRepo"
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "ProjectionUnavailable")
+		}
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
+			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")
 		}
 		if common.IsErrBadRequest(err) {
-			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
 		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElementReferences"), nil
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElementReferences")
 	}
 
 	jsonableArray := make([]map[string]any, 0, len(references))
 	for _, ref := range references {
 		jsonRef, convErr := jsonization.ToJsonable(ref)
 		if convErr != nil {
-			return newAPIErrorResponse(convErr, http.StatusInternalServerError, operation, "ToJsonable"), nil
+			return newAPIErrorResponse(convErr, http.StatusInternalServerError, operation, "ToJsonable")
 		}
 		jsonableArray = append(jsonableArray, jsonRef)
 	}
@@ -1656,7 +1879,7 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElementsReferenceSubmode
 		Result:         jsonableArray,
 	}
 
-	return gen.Response(http.StatusOK, res), nil
+	return gen.Response(http.StatusOK, res)
 }
 
 // GetAllSubmodelElementsPathSubmodelRepo - Returns all submodel elements including their hierarchy in the Path notation
@@ -1676,18 +1899,32 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElementsPathSubmodelRepo
 	}
 
 	if !isLevelValid(level) {
-		return newAPIErrorResponse(errors.New("invalid level parameter"), http.StatusBadRequest, operation, "InvalidLevelParameter"), nil
+		return InvalidElementPathPageLevel(), nil
 	}
 
 	paths, nextCursor, err := s.submodelBackend.GetSubmodelElementPathPage(ctx, decodedSubmodelIdentifier, buildLimitPtr(limit), decodedCursor, level)
+	return ElementPathPageResponse(paths, nextCursor, err), nil
+}
+
+// InvalidElementPathPageLevel preserves the public depth diagnostic for a paged path projection.
+func InvalidElementPathPageLevel() gen.ImplResponse {
+	return newAPIErrorResponse(errors.New("invalid level parameter"), http.StatusBadRequest, "GetAllSubmodelElementsPathSubmodelRepo", "InvalidLevelParameter")
+}
+
+// ElementPathPageResponse formats authorized paths and their continuation.
+func ElementPathPageResponse(paths []string, nextCursor string, err error) gen.ImplResponse {
+	const operation = "GetAllSubmodelElementsPathSubmodelRepo"
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "ProjectionUnavailable")
+		}
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound"), nil
+			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")
 		}
 		if common.IsErrBadRequest(err) {
-			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
 		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElementPathPage"), nil
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElementPathPage")
 	}
 
 	res := gen.GetPathItemsResult{
@@ -1695,7 +1932,7 @@ func (s *SubmodelRepositoryAPIAPIService) GetAllSubmodelElementsPathSubmodelRepo
 		Result:         paths,
 	}
 
-	return gen.Response(http.StatusOK, res), nil
+	return gen.Response(http.StatusOK, res)
 }
 
 // GetSubmodelElementByPathSubmodelRepo - Returns a specific submodel element from the Submodel at a specified path
@@ -1719,13 +1956,20 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelElementByPathSubmodelRepo(c
 
 	element, err := s.submodelBackend.GetSubmodelElement(ctx, decodedSubmodelIdentifier, idShortPath, normalizedExtent == extentWithBlobValue, level)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
+		switch {
+		case errors.Is(err, auth.ErrElementRelationshipDenied):
+			return common.NewErrorResponse(errors.New("access denied"), http.StatusForbidden, "Middleware", "Rules", "Denied"), nil
+		case errors.Is(err, auth.ErrReBACUnavailable):
+			return common.NewErrorResponse(auth.ErrReBACUnavailable, http.StatusServiceUnavailable, "Middleware", "ReBAC", "Unavailable"), nil
+		case errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err):
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelElementNotFound"), nil
-		}
-		if common.IsErrBadRequest(err) {
+		case common.IsErrServiceUnavailable(err):
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProtectedRead"), nil
+		case common.IsErrBadRequest(err):
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+		default:
+			return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElement"), nil
 		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElement"), nil
 	}
 	converted, convErr := jsonization.ToJsonable(element)
 	if convErr != nil {
@@ -1756,7 +2000,29 @@ func (s *SubmodelRepositoryAPIAPIService) PutSubmodelElementByPathSubmodelRepo(c
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
 	}
 
+	if s.submodelBackend.UsesProtectedWriter() {
+		return s.PutProtectedNamedElement(ctx, "", decodedSubmodelIdentifier, idShortPath, submodelElement)
+	}
 	isUpdate, err := s.submodelBackend.PutSubmodelElement(ctx, decodedSubmodelIdentifier, idShortPath, submodelElement)
+	return namedElementPutResponse(submodelElement, isUpdate, err)
+}
+
+// PutProtectedNamedElement applies the protected element write and reuses the ordinary PUT response.
+func (s *SubmodelRepositoryAPIAPIService) PutProtectedNamedElement(ctx context.Context, shell, id, path string,
+	element types.ISubmodelElement,
+) (gen.ImplResponse, error) {
+	isUpdate, err := s.submodelBackend.MutateProtectedNamedElement(ctx, shell, id, path, http.MethodPut, element)
+	if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+		return gen.ImplResponse{}, err
+	}
+	if common.IsErrServiceUnavailable(err) {
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, "PutSubmodelElementByPathSubmodelRepo", "PutSubmodelElement"), nil
+	}
+	return namedElementPutResponse(element, isUpdate, err)
+}
+
+func namedElementPutResponse(submodelElement types.ISubmodelElement, isUpdate bool, err error) (gen.ImplResponse, error) {
+	const operation = "PutSubmodelElementByPathSubmodelRepo"
 	if err != nil {
 		if common.IsErrDenied(err) {
 			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
@@ -1807,6 +2073,9 @@ func (s *SubmodelRepositoryAPIAPIService) PostSubmodelElementByPathSubmodelRepo(
 
 	insertedPath, err := s.submodelBackend.AddSubmodelElementWithPath(ctx, decodedSubmodelIdentifier, idShortPath, submodelElement)
 	if err != nil {
+		if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+			return gen.ImplResponse{}, err
+		}
 		return newPostSubmodelElementByPathErrorResponse(err), nil
 	}
 
@@ -1830,18 +2099,38 @@ func (s *SubmodelRepositoryAPIAPIService) PostSubmodelElementByPathSubmodelRepo(
 //   - gen.ImplResponse: Response indicating successful deletion (HTTP 204)
 //   - error: Error if the deletion fails
 func (s *SubmodelRepositoryAPIAPIService) DeleteSubmodelElementByPathSubmodelRepo(ctx context.Context, submodelIdentifier string, idShortPath string) (gen.ImplResponse, error) {
-	const operation = "DeleteSubmodelElementByPathSubmodelRepo"
+	const operation = deleteSubmodelElementOperation
 
 	decodedSubmodelIdentifier, response, ok := decodeSubmodelIdentifierOrAPIError(submodelIdentifier, operation)
 	if !ok {
 		return response, nil
 	}
 
-	if err := s.submodelBackend.DeleteSubmodelElementByPath(ctx, decodedSubmodelIdentifier, idShortPath); err != nil {
-		return newDeleteSubmodelElementErrorResponse(err, operation, "DeleteSubmodelElementByPath"), nil
+	if s.submodelBackend.UsesProtectedWriter() {
+		return s.DeleteProtectedSubmodelElement(ctx, "", decodedSubmodelIdentifier, idShortPath)
 	}
+	return submodelElementDeleteResponse(s.submodelBackend.DeleteSubmodelElementByPath(ctx, decodedSubmodelIdentifier, idShortPath)), nil
+}
 
-	return gen.Response(http.StatusNoContent, nil), nil
+const deleteSubmodelElementOperation = "DeleteSubmodelElementByPathSubmodelRepo"
+
+// DeleteProtectedSubmodelElement uses the same addressed response on direct and Shell-linked routes.
+func (s *SubmodelRepositoryAPIAPIService) DeleteProtectedSubmodelElement(ctx context.Context, shell, identifier, path string) (gen.ImplResponse, error) {
+	err := s.submodelBackend.DeleteProtectedElement(ctx, shell, identifier, path)
+	if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+		return gen.ImplResponse{}, err
+	}
+	if common.IsErrServiceUnavailable(err) {
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, deleteSubmodelElementOperation, "DeleteSubmodelElementByPath"), nil
+	}
+	return submodelElementDeleteResponse(err), nil
+}
+
+func submodelElementDeleteResponse(err error) gen.ImplResponse {
+	if err == nil {
+		return gen.Response(http.StatusNoContent, nil)
+	}
+	return newDeleteSubmodelElementErrorResponse(err, deleteSubmodelElementOperation, "DeleteSubmodelElementByPath")
 }
 
 // PatchSubmodelElementByPathSubmodelRepo - Updates an existing SubmodelElement
@@ -1858,6 +2147,10 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelElementByPathSubmodelRepo
 
 	if submodelElement == nil {
 		return newAPIErrorResponse(errors.New("submodel element payload is required"), http.StatusBadRequest, operation, "MissingSubmodelElementPayload"), nil
+	}
+
+	if s.submodelBackend.UsesProtectedWriter() {
+		return s.PatchProtectedNamedElement(ctx, "", decodedSubmodelIdentifier, idShortPath, submodelElement)
 	}
 
 	mergeCtx, filterErr := auth.ContextWithoutFragmentFilters(ctx)
@@ -1891,6 +2184,29 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelElementByPathSubmodelRepo
 	}
 
 	err := s.submodelBackend.UpdateSubmodelElement(ctx, decodedSubmodelIdentifier, idShortPath, mergedElement, false)
+	return namedElementPatchResponse(err)
+}
+
+// PatchProtectedNamedElement applies the exact signed element patch without a preliminary application read.
+func (s *SubmodelRepositoryAPIAPIService) PatchProtectedNamedElement(ctx context.Context, shell, id, path string,
+	element types.ISubmodelElement,
+) (gen.ImplResponse, error) {
+	const operation = "PatchSubmodelElementByPathSubmodelRepo"
+	if element == nil {
+		return newAPIErrorResponse(errors.New("submodel element payload is required"), http.StatusBadRequest, operation, "MissingSubmodelElementPayload"), nil
+	}
+	_, err := s.submodelBackend.MutateProtectedNamedElement(ctx, shell, id, path, http.MethodPatch, element)
+	if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+		return gen.ImplResponse{}, err
+	}
+	if common.IsErrServiceUnavailable(err) {
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "UpdateSubmodelElement"), nil
+	}
+	return namedElementPatchResponse(err)
+}
+
+func namedElementPatchResponse(err error) (gen.ImplResponse, error) {
+	const operation = "PatchSubmodelElementByPathSubmodelRepo"
 	if err != nil {
 		if common.IsErrNotFound(err) || errors.Is(err, sql.ErrNoRows) {
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelElementNotFound"), nil
@@ -1919,23 +2235,37 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelElementByPathMetadataSubmod
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
 	}
 
+	if s.submodelBackend.UsesProtectedReader() {
+		metadata, err := s.submodelBackend.ReadProtectedMetadataAtPath(ctx, decodedSubmodelIdentifier, idShortPath)
+		if err != nil {
+			return elementMetadataReadError(err, operation), nil
+		}
+		return gen.Response(http.StatusOK, metadata), nil
+	}
 	element, err := s.submodelBackend.GetSubmodelElementWithoutChildren(ctx, decodedSubmodelIdentifier, idShortPath)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelElementNotFound"), nil
-		}
-		if common.IsErrBadRequest(err) {
-			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
-		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElement"), nil
+		return elementMetadataReadError(err, operation), nil
 	}
 
-	metadata, conversionErr := toSubmodelElementMetadata(element)
+	metadata, conversionErr := common.SubmodelElementMetadata(element)
 	if conversionErr != nil {
 		return newAPIErrorResponse(conversionErr, http.StatusInternalServerError, operation, "ToSubmodelElementMetadata"), nil
 	}
 
 	return gen.Response(http.StatusOK, metadata), nil
+}
+
+func elementMetadataReadError(err error, operation string) gen.ImplResponse {
+	if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
+		return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelElementNotFound")
+	}
+	if common.IsErrServiceUnavailable(err) {
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProtectedRead")
+	}
+	if common.IsErrBadRequest(err) {
+		return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
+	}
+	return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "GetSubmodelElement")
 }
 
 // PatchSubmodelElementByPathMetadataSubmodelRepo - Updates the metadata attributes an existing SubmodelElement
@@ -1950,6 +2280,21 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelElementByPathMetadataSubm
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
 	}
 
+	return s.patchElementMetadata(ctx, "", decodedSubmodelIdentifier, idShortPath, submodelElementMetadata)
+}
+
+// PatchProtectedElementMetadata reuses the ordinary metadata response for the signed Shell-linked route.
+func (s *SubmodelRepositoryAPIAPIService) PatchProtectedElementMetadata(ctx context.Context, shell, identifier, path string,
+	metadata gen.SubmodelElementMetadata,
+) (gen.ImplResponse, error) {
+	return s.patchElementMetadata(ctx, shell, identifier, path, metadata)
+}
+
+func (s *SubmodelRepositoryAPIAPIService) patchElementMetadata(ctx context.Context, shell, identifier, path string,
+	submodelElementMetadata gen.SubmodelElementMetadata,
+) (gen.ImplResponse, error) {
+	const operation = "PatchSubmodelElementByPathMetadataSubmodelRepo"
+
 	patchJSON, patchJSONErr := submodelElementMetadataToJSONPatch(submodelElementMetadata)
 	if patchJSONErr != nil {
 		return newAPIErrorResponse(patchJSONErr, http.StatusBadRequest, operation, "InvalidSubmodelElementMetadata"), nil
@@ -1958,23 +2303,34 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelElementByPathMetadataSubm
 		patchJSON = rawPatchJSON
 	}
 
-	if err := s.submodelBackend.PatchSubmodelElementMetadata(ctx, decodedSubmodelIdentifier, idShortPath, patchJSON); err != nil {
-		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
-			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelElementNotFound"), nil
+	if s.submodelBackend.UsesProtectedWriter() {
+		err := s.submodelBackend.PatchProtectedElementMetadata(ctx, shell, identifier, path, patchJSON)
+		if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+			return gen.ImplResponse{}, err
 		}
-		if common.IsErrBadRequest(err) {
-			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "UpdateSubmodelElement"), nil
 		}
-		if common.IsErrDenied(err) {
-			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
-		}
-		if common.IsErrConflict(err) {
-			return newAPIErrorResponse(err, http.StatusConflict, operation, "Conflict"), nil
-		}
-		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "UpdateSubmodelElement"), nil
+		return elementMetadataPatchResponse(err, operation), nil
 	}
+	return elementMetadataPatchResponse(s.submodelBackend.PatchSubmodelElementMetadata(ctx, identifier, path, patchJSON), operation), nil
+}
 
-	return gen.Response(http.StatusNoContent, nil), nil
+func elementMetadataPatchResponse(err error, operation string) gen.ImplResponse {
+	switch {
+	case err == nil:
+		return gen.Response(http.StatusNoContent, nil)
+	case errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err):
+		return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelElementNotFound")
+	case common.IsErrBadRequest(err):
+		return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest")
+	case common.IsErrDenied(err):
+		return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied")
+	case common.IsErrConflict(err):
+		return newAPIErrorResponse(err, http.StatusConflict, operation, "Conflict")
+	default:
+		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "UpdateSubmodelElement")
+	}
 }
 
 // GetSubmodelElementByPathValueOnlySubmodelRepo - Returns a specific submodel element from the Submodel at a specified path in the ValueOnly representation
@@ -1999,6 +2355,9 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelElementByPathValueOnlySubmo
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelElementNotFound"), nil
+		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProtectedRead"), nil
 		}
 		if common.IsErrBadRequest(err) {
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
@@ -2032,6 +2391,16 @@ func (s *SubmodelRepositoryAPIAPIService) PatchSubmodelElementByPathValueOnlySub
 
 	err := s.submodelBackend.UpdateSubmodelElementValueOnly(ctx, string(decodedIdentifier), idShortPath, submodelElementValue)
 	if err != nil {
+		if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+			return gen.ImplResponse{}, err
+		}
+		if s.submodelBackend.UsesProtectedWriter() && common.IsErrDenied(err) &&
+			!errors.Is(err, submodelelements.ErrProtectedPropertyPostStateDenied) {
+			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
+		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "RecorderUnavailable"), nil
+		}
 		if common.IsErrBadRequest(err) {
 			return newAPIErrorResponse(err, http.StatusBadRequest, operation, "BadRequest"), nil
 		}
@@ -2057,6 +2426,9 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelElementByPathReferenceSubmo
 
 	reference, err := s.submodelBackend.GetSubmodelElementReference(ctx, decodedSubmodelIdentifier, idShortPath)
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProtectedRead"), nil
+		}
 		if common.IsErrNotFound(err) {
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelElementNotFound"), nil
 		}
@@ -2094,6 +2466,9 @@ func (s *SubmodelRepositoryAPIAPIService) GetSubmodelElementByPathPathSubmodelRe
 
 	paths, err := s.submodelBackend.GetSubmodelElementPathsByPath(ctx, decodedSubmodelIdentifier, idShortPath, level)
 	if err != nil {
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProtectedRead"), nil
+		}
 		if errors.Is(err, sql.ErrNoRows) || common.IsErrNotFound(err) {
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelElementNotFound"), nil
 		}
@@ -2115,6 +2490,10 @@ func (s *SubmodelRepositoryAPIAPIService) GetFileByPathSubmodelRepo(ctx context.
 	decodedSubmodelIdentifier, decodeErr := common.DecodeAPIIdentifier(submodelIdentifier)
 	if decodeErr != nil {
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
+	}
+
+	if s.submodelBackend.UsesProtectedReader() {
+		return s.getProtectedFileAttachment(ctx, decodedSubmodelIdentifier, idShortPath), nil
 	}
 
 	fileSme, err := s.submodelBackend.GetSubmodelElement(ctx, decodedSubmodelIdentifier, idShortPath, true, "")
@@ -2177,6 +2556,9 @@ func (s *SubmodelRepositoryAPIAPIService) PutFileByPathSubmodelRepo(
 	if decodeErr != nil {
 		return newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "MalformedSubmodelIdentifier"), nil
 	}
+	if s.submodelBackend.UsesProtectedWriter() {
+		return s.uploadFileAttachment(ctx, operation, decodedSubmodelIdentifier, idShortPath, fileName, contentType, file)
+	}
 	shouldEnforceExtraSecurityCheck, err := auth.ShouldEnforceFormula(ctx)
 	if err != nil {
 		return newAPIErrorResponse(err, http.StatusInternalServerError, operation, "ShouldEnforceFormula"), nil
@@ -2211,8 +2593,25 @@ func (s *SubmodelRepositoryAPIAPIService) PutFileByPathSubmodelRepo(
 		return newAPIErrorResponse(attachmentErr, http.StatusInternalServerError, operation, "FileAttachmentExists"), nil
 	}
 
-	err = s.submodelBackend.UploadFileAttachmentReaderWithHistory(ctx, decodedSubmodelIdentifier, idShortPath, file, fileName, contentType, "")
+	return s.uploadFileAttachment(ctx, operation, decodedSubmodelIdentifier, idShortPath, fileName, contentType, file)
+}
+
+func (s *SubmodelRepositoryAPIAPIService) uploadFileAttachment(
+	ctx context.Context,
+	operation, submodelIdentifier, idShortPath, fileName, contentType string,
+	file io.Reader,
+) (gen.ImplResponse, error) {
+	err := s.submodelBackend.UploadFileAttachmentReaderWithHistory(ctx, submodelIdentifier, idShortPath, file, fileName, contentType, "")
 	if err != nil {
+		if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+			return gen.ImplResponse{}, err
+		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "UploadFileAttachment"), nil
+		}
+		if common.IsErrMethodNotAllowed(err) {
+			return newAPIErrorResponse(err, http.StatusMethodNotAllowed, operation, "MethodNotAllowed"), nil
+		}
 		if common.IsErrDenied(err) {
 			return newAPIErrorResponse(err, http.StatusForbidden, operation, "Denied"), nil
 		}
@@ -2239,7 +2638,14 @@ func (s *SubmodelRepositoryAPIAPIService) DeleteFileByPathSubmodelRepo(ctx conte
 		return response, nil
 	}
 
-	if err := s.submodelBackend.DeleteFileAttachmentWithHistory(ctx, decodedSubmodelIdentifier, idShortPath); err != nil {
+	err := s.submodelBackend.DeleteFileAttachmentWithHistory(ctx, decodedSubmodelIdentifier, idShortPath)
+	if err != nil {
+		if dbpolicy.LinkedSubmodelWriteFailure(err) != "" {
+			return gen.ImplResponse{}, err
+		}
+		if common.IsErrServiceUnavailable(err) {
+			return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "DeleteFileAttachment"), nil
+		}
 		return newDeleteSubmodelElementErrorResponse(err, operation, "DeleteFileAttachment"), nil
 	}
 
@@ -2251,6 +2657,19 @@ type preparedOperationDelegation struct {
 	element                   types.ISubmodelElement
 	delegationURL             string
 	timeout                   time.Duration
+	protectedDigest           [32]byte
+	resourceRevision          int64
+}
+
+func (s *SubmodelRepositoryAPIAPIService) prepareDelegation(
+	ctx context.Context,
+	submodelIdentifier, idShortPath, timeout, operation string,
+) (preparedOperationDelegation, gen.ImplResponse, error) {
+	if s.submodelBackend.UsesProtectedReader() {
+		return s.prepareProtectedOperation(ctx, submodelIdentifier, idShortPath, timeout, operation)
+	}
+	prepared, rejection, _ := s.prepareOperationDelegation(ctx, submodelIdentifier, idShortPath, timeout, operation)
+	return prepared, rejection, nil
 }
 
 func (s *SubmodelRepositoryAPIAPIService) prepareOperationDelegation(
@@ -2345,10 +2764,9 @@ func (s *SubmodelRepositoryAPIAPIService) InvokeOperationSubmodelRepo(ctx contex
 	if async {
 		return s.invokeOperationAsync(ctx, submodelIdentifier, idShortPath, operationRequest)
 	}
-
-	prepared, response, ok := s.prepareOperationDelegation(ctx, submodelIdentifier, idShortPath, operationRequest.ClientTimeoutDuration, operation)
-	if !ok {
-		return response, nil
+	prepared, rejection, err := s.prepareDelegation(ctx, submodelIdentifier, idShortPath, operationRequest.ClientTimeoutDuration, operation)
+	if rejection.Code != 0 || err != nil {
+		return rejection, err
 	}
 
 	return invokePreparedOperation(ctx, prepared, buildDelegatedOperationInput(operationRequest), operation)
@@ -2361,9 +2779,9 @@ func (s *SubmodelRepositoryAPIAPIService) InvokeOperationValueOnly(ctx context.C
 	_ = aasIdentifier
 	const operation = "InvokeOperationValueOnly"
 
-	prepared, response, ok := s.prepareOperationDelegation(ctx, submodelIdentifier, idShortPath, operationRequestValueOnly.ClientTimeoutDuration, operation)
-	if !ok {
-		return response, nil
+	prepared, rejection, err := s.prepareDelegation(ctx, submodelIdentifier, idShortPath, operationRequestValueOnly.ClientTimeoutDuration, operation)
+	if rejection.Code != 0 || err != nil {
+		return rejection, err
 	}
 	operationRequest, conversionErr := operationRequestFromValueOnly(prepared.element, operationRequestValueOnly)
 	if conversionErr != nil {
@@ -2402,9 +2820,9 @@ func (s *SubmodelRepositoryAPIAPIService) InvokeOperationAsync(ctx context.Conte
 func (s *SubmodelRepositoryAPIAPIService) invokeOperationAsync(ctx context.Context, submodelIdentifier string, idShortPath string, operationRequest gen.OperationRequest) (gen.ImplResponse, error) {
 	const operation = "InvokeOperationAsync"
 
-	prepared, response, ok := s.prepareOperationDelegation(ctx, submodelIdentifier, idShortPath, operationRequest.ClientTimeoutDuration, operation)
-	if !ok {
-		return response, nil
+	prepared, rejection, err := s.prepareDelegation(ctx, submodelIdentifier, idShortPath, operationRequest.ClientTimeoutDuration, operation)
+	if rejection.Code != 0 || err != nil {
+		return rejection, err
 	}
 	return s.startPreparedOperationAsync(ctx, submodelIdentifier, idShortPath, operationRequest, prepared, operation)
 }
@@ -2417,31 +2835,34 @@ func (s *SubmodelRepositoryAPIAPIService) startPreparedOperationAsync(
 	prepared preparedOperationDelegation,
 	operation string,
 ) (gen.ImplResponse, error) {
-	decodedSubmodelIdentifier := prepared.decodedSubmodelIdentifier
-	delegationURL := prepared.delegationURL
-	timeout := prepared.timeout
-
 	if !s.tryAcquireAsyncDelegationSlot() {
 		capacityErr := errors.New("SMREPO-INVOKEOPASY-CAPACITY asynchronous delegation capacity is exhausted")
 		return newAPIErrorResponse(capacityErr, http.StatusTooManyRequests, operation, "DelegationCapacityExhausted"), nil
 	}
 
-	executionDeadline := time.Now().UTC().Add(timeout)
-	handleID, handleErr := s.asyncJobManager.Start(ctx, auth.OwnerKeyFromContext(ctx), asyncjob.StartOptions{
-		JobKind: "submodel-repository.delegated-operation",
-		Metadata: map[string]string{
-			delegatedAsyncSubmodelIdentifierMetadataKey: decodedSubmodelIdentifier,
-			delegatedAsyncIDShortPathMetadataKey:        idShortPath,
-		},
-		ExecutionDeadline: executionDeadline,
+	metadata := map[string]string{
+		delegatedAsyncSubmodelIdentifierMetadataKey: prepared.decodedSubmodelIdentifier,
+		delegatedAsyncIDShortPathMetadataKey:        idShortPath,
+	}
+	if s.submodelBackend.UsesProtectedReader() {
+		metadata["dispatchRevision"] = strconv.FormatInt(prepared.resourceRevision, 10)
+	}
+	handleID, handleErr := s.asyncJobManager.Start(ctx, s.operationJobOwner(ctx), asyncjob.StartOptions{
+		JobKind:           "submodel-repository.delegated-operation",
+		Metadata:          metadata,
+		ExecutionDeadline: time.Now().UTC().Add(prepared.timeout),
 	})
 	if handleErr != nil {
 		s.releaseAsyncDelegationSlot()
+		if common.IsPostgresErrorCode(handleErr, "42501") || dbpolicy.LinkedSubmodelWriteFailure(handleErr) != "" {
+			_, rejection, err := protectedOperationFailure(handleErr, operation)
+			return rejection, err
+		}
 		return newAPIErrorResponse(handleErr, http.StatusInternalServerError, operation, "CreateAsyncHandle"), nil
 	}
 
 	delegatedInput := buildDelegatedOperationInput(operationRequest)
-	go s.executePreparedOperationAsync(ctx, handleID, delegationURL, delegatedInput, timeout, operation)
+	go s.executePreparedOperationAsync(ctx, handleID, idShortPath, prepared, delegatedInput, operation)
 
 	location := fmt.Sprintf(
 		"/submodels/%s/submodel-elements/%s/operation-status/%s",
@@ -2455,19 +2876,24 @@ func (s *SubmodelRepositoryAPIAPIService) startPreparedOperationAsync(
 
 func (s *SubmodelRepositoryAPIAPIService) executePreparedOperationAsync(
 	ctx context.Context,
-	handleID string,
-	delegationURL string,
+	handleID, element string,
+	prepared preparedOperationDelegation,
 	delegatedInput []types.IOperationVariable,
-	timeout time.Duration,
 	operation string,
 ) {
 	defer s.releaseAsyncDelegationSlot()
-	delegationCtx, cancelDelegation := s.newAsyncDelegationContext(ctx, timeout)
+	delegationCtx, cancelDelegation := s.newAsyncDelegationContext(ctx, prepared.timeout)
 	defer cancelDelegation()
 	stopHeartbeat := s.asyncJobManager.KeepAlive(delegationCtx, handleID)
 	defer stopHeartbeat()
 
-	statusCode, delegatedBody, delegateErr := doDelegatedOperationCall(delegationCtx, delegationURL, delegatedInput, timeout)
+	if err := s.checkProtectedDispatch(delegationCtx, prepared, element); err != nil {
+		denied := common.NewErrDenied("SMREPO-OPERATION-DISPATCH-DENIED executing this operation is no longer allowed")
+		response := newAPIErrorResponse(denied, http.StatusForbidden, operation, "DelegateOperationCall")
+		s.failPreparedOperationAsync(delegationCtx, handleID, gen.EXECUTIONSTATE_FAILED, response, "SMREPO-INVOKEOPASY-PERSISTDENIAL")
+		return
+	}
+	statusCode, delegatedBody, delegateErr := doDelegatedOperationCall(delegationCtx, prepared.delegationURL, delegatedInput, prepared.timeout)
 	if delegateErr != nil {
 		slog.ErrorContext(delegationCtx, "asynchronous delegated operation invocation failed", "error.code", "SMREPO-INVOKEOPASY-DELEGATE", "async_job.handle_id", handleID, "error", delegateErr)
 		errorResponse := newAPIErrorResponse(delegateErr, http.StatusBadGateway, operation, "DelegateOperationCall")
@@ -2525,9 +2951,9 @@ func (s *SubmodelRepositoryAPIAPIService) InvokeOperationAsyncValueOnly(ctx cont
 		return newAPIErrorResponse(timeoutRequiredErr, http.StatusBadRequest, operation, "MissingClientTimeoutDuration"), nil
 	}
 
-	prepared, response, ok := s.prepareOperationDelegation(ctx, submodelIdentifier, idShortPath, operationRequestValueOnly.ClientTimeoutDuration, operation)
-	if !ok {
-		return response, nil
+	prepared, rejection, err := s.prepareDelegation(ctx, submodelIdentifier, idShortPath, operationRequestValueOnly.ClientTimeoutDuration, operation)
+	if rejection.Code != 0 || err != nil {
+		return rejection, err
 	}
 	operationRequest, conversionErr := operationRequestFromValueOnly(prepared.element, operationRequestValueOnly)
 	if conversionErr != nil {
@@ -2542,9 +2968,9 @@ func (s *SubmodelRepositoryAPIAPIService) InvokeOperationAsyncValueOnly(ctx cont
 func (s *SubmodelRepositoryAPIAPIService) GetOperationAsyncStatus(ctx context.Context, submodelIdentifier string, idShortPath string, handleID string) (gen.ImplResponse, error) {
 	const operation = "GetOperationAsyncStatus"
 
-	record, response, ok := s.findOperationAsyncRecord(ctx, submodelIdentifier, idShortPath, handleID, operation)
+	record, response, ok, operationErr := s.findOperationAsyncRecord(ctx, submodelIdentifier, idShortPath, handleID, operation)
 	if !ok {
-		return response, nil
+		return response, operationErr
 	}
 
 	if record.ExecutionState == "Running" {
@@ -2567,9 +2993,9 @@ func (s *SubmodelRepositoryAPIAPIService) GetOperationAsyncStatus(ctx context.Co
 func (s *SubmodelRepositoryAPIAPIService) GetOperationAsyncResult(ctx context.Context, submodelIdentifier string, idShortPath string, handleID string) (gen.ImplResponse, error) {
 	const operation = "GetOperationAsyncResult"
 
-	record, response, ok := s.findFinishedOperationAsyncRecord(ctx, submodelIdentifier, idShortPath, handleID, operation)
+	record, response, ok, operationErr := s.findFinishedOperationAsyncRecord(ctx, submodelIdentifier, idShortPath, handleID, operation)
 	if !ok {
-		return response, nil
+		return response, operationErr
 	}
 
 	if record.ExecutionState == "Failed" {
@@ -2585,9 +3011,9 @@ func (s *SubmodelRepositoryAPIAPIService) GetOperationAsyncResult(ctx context.Co
 func (s *SubmodelRepositoryAPIAPIService) GetOperationAsyncResultValueOnly(ctx context.Context, submodelIdentifier string, idShortPath string, handleID string) (gen.ImplResponse, error) {
 	const operation = "GetOperationAsyncResultValueOnly"
 
-	record, response, ok := s.findFinishedOperationAsyncRecord(ctx, submodelIdentifier, idShortPath, handleID, operation)
+	record, response, ok, operationErr := s.findFinishedOperationAsyncRecord(ctx, submodelIdentifier, idShortPath, handleID, operation)
 	if !ok {
-		return response, nil
+		return response, operationErr
 	}
 
 	if record.ExecutionState == "Failed" {
@@ -2607,23 +3033,36 @@ func (s *SubmodelRepositoryAPIAPIService) findOperationAsyncRecord(
 	idShortPath string,
 	handleID string,
 	operation string,
-) (asyncjob.Record, gen.ImplResponse, bool) {
+) (asyncjob.Record, gen.ImplResponse, bool, error) {
 	decodedSubmodelIdentifier, response, ok := decodeSubmodelIdentifierOrAPIError(submodelIdentifier, operation)
 	if !ok {
-		return asyncjob.Record{}, response, false
+		return asyncjob.Record{}, response, false, nil
 	}
 
-	record, found, handleErr := s.asyncJobManager.GetForOwner(ctx, handleID, auth.OwnerKeyFromContext(ctx))
+	record, found, handleErr := s.asyncJobManager.GetForOwner(ctx, handleID, s.operationJobOwner(ctx))
 	if handleErr != nil {
-		return asyncjob.Record{}, newAPIErrorResponse(handleErr, http.StatusInternalServerError, operation, "ReadHandle"), false
+		if dbpolicy.LinkedSubmodelWriteFailure(handleErr) != "" {
+			return asyncjob.Record{}, gen.ImplResponse{}, false, handleErr
+		}
+		if common.IsPostgresErrorCode(handleErr, "42501") || common.IsErrDenied(handleErr) {
+			denied := common.NewErrDenied("SMREPO-OPERATION-JOB-DENIED reading this operation handle is not allowed")
+			return asyncjob.Record{}, newAPIErrorResponse(denied, http.StatusForbidden, operation, "ReadHandle"), false, nil
+		}
+		return asyncjob.Record{}, newAPIErrorResponse(handleErr, http.StatusInternalServerError, operation, "ReadHandle"), false, nil
 	}
 	if !found ||
 		record.Metadata[delegatedAsyncSubmodelIdentifierMetadataKey] != decodedSubmodelIdentifier ||
 		record.Metadata[delegatedAsyncIDShortPathMetadataKey] != idShortPath {
 		handleErr := common.NewErrNotFound(handleID)
-		return asyncjob.Record{}, newAPIErrorResponse(handleErr, http.StatusNotFound, operation, "HandleNotFound"), false
+		return asyncjob.Record{}, newAPIErrorResponse(handleErr, http.StatusNotFound, operation, "HandleNotFound"), false, nil
 	}
-	return record, gen.ImplResponse{}, true
+	return record, gen.ImplResponse{}, true, nil
+}
+func (s *SubmodelRepositoryAPIAPIService) operationJobOwner(ctx context.Context) string {
+	if s.submodelBackend.UsesProtectedReader() {
+		return auth.ScopedJobOwnerKey(auth.ClaimsFromContext(ctx))
+	}
+	return auth.OwnerKeyFromContext(ctx)
 }
 
 func (s *SubmodelRepositoryAPIAPIService) findFinishedOperationAsyncRecord(
@@ -2632,16 +3071,16 @@ func (s *SubmodelRepositoryAPIAPIService) findFinishedOperationAsyncRecord(
 	idShortPath string,
 	handleID string,
 	operation string,
-) (asyncjob.Record, gen.ImplResponse, bool) {
-	record, response, ok := s.findOperationAsyncRecord(ctx, submodelIdentifier, idShortPath, handleID, operation)
+) (asyncjob.Record, gen.ImplResponse, bool, error) {
+	record, response, ok, operationErr := s.findOperationAsyncRecord(ctx, submodelIdentifier, idShortPath, handleID, operation)
 	if !ok {
-		return asyncjob.Record{}, response, false
+		return asyncjob.Record{}, response, false, operationErr
 	}
 	if record.ExecutionState == "Running" {
 		notCompletedErr := errors.New("SMREPO-GETOPASYRES-RUNNING operation is still running")
-		return asyncjob.Record{}, newAPIErrorResponse(notCompletedErr, http.StatusBadRequest, operation, "OperationStillRunning"), false
+		return asyncjob.Record{}, newAPIErrorResponse(notCompletedErr, http.StatusBadRequest, operation, "OperationStillRunning"), false, nil
 	}
-	return record, gen.ImplResponse{}, true
+	return record, gen.ImplResponse{}, true, nil
 }
 
 func (s *SubmodelRepositoryAPIAPIService) querySubmodelIdentifiers(ctx context.Context, limit int32, cursor string) (gen.ImplResponse, error) {
@@ -2676,6 +3115,10 @@ func (s *SubmodelRepositoryAPIAPIService) QuerySubmodels(
 	decodedCursor, detail, paginationErr := common.DecodeAPIPagination(limit, cursor)
 	if paginationErr != nil {
 		return common.NewErrorResponse(paginationErr, http.StatusBadRequest, componentName, "QuerySubmodels", detail), nil
+	}
+
+	if s.submodelBackend.UsesProtectedReader() {
+		return s.queryProtectedSubmodels(ctx, limit, decodedCursor, query)
 	}
 
 	querySelectionCtx, queryContextErr := auth.WithAuthorizedQuery(ctx, auth.SemanticResourceSM, query)
@@ -2722,6 +3165,26 @@ func (s *SubmodelRepositoryAPIAPIService) QuerySubmodels(
 		}
 	}
 
+	return submodelQueryResult(sms, nextCursor)
+}
+
+func (s *SubmodelRepositoryAPIAPIService) queryProtectedSubmodels(ctx context.Context, limit int32, cursor string, query grammar.Query) (gen.ImplResponse, error) {
+	const operation = "QuerySubmodels"
+	if query.SelectsIdentifiers() {
+		ids, next, err := s.submodelBackend.GetProtectedIdentifierPage(ctx, limit, cursor, query)
+		return common.ProtectedIdentifierQueryResponse(componentName, operation, ids, next, err)
+	}
+	models, next, err := s.submodelBackend.GetProtectedFullSubmodelQuery(ctx, limit, cursor, query)
+	if common.IsErrServiceUnavailable(err) {
+		return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, operation, "ProtectedQuery"), nil
+	}
+	if err != nil {
+		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, operation, "ProtectedQuery"), err
+	}
+	return submodelQueryResult(models, next)
+}
+
+func submodelQueryResult(sms []types.ISubmodel, nextCursor string) (gen.ImplResponse, error) {
 	converted := make([]map[string]any, 0, len(sms))
 	for _, sm := range sms {
 		jsonable, convertErr := jsonization.ToJsonable(sm)
@@ -2756,21 +3219,24 @@ func withAuthorizedSubmodelListSelectors(ctx context.Context, idShort string, se
 	return auth.WithAuthorizedReferenceSelectors(ctx, auth.SemanticResourceSM, auth.ReferenceSelector{Field: "$sm#semanticId", Reference: semanticID})
 }
 
-func prepareSubmodelListSelectors(ctx context.Context, idShort, semanticID, operation string) (context.Context, *gen.ImplResponse, error) {
+func prepareSubmodelListSelectors(ctx context.Context, idShort, semanticID, operation string) (context.Context, types.IReference, *gen.ImplResponse, error) {
 	decodedSemanticID, decodeErr := decodeOptionalSemanticID(semanticID)
 	if decodeErr != nil {
 		response := newAPIErrorResponse(decodeErr, http.StatusBadRequest, operation, "BadSemanticID")
-		return ctx, &response, nil
+		return ctx, nil, &response, nil
 	}
 	ctx, selectorErr := withAuthorizedSubmodelListSelectors(ctx, idShort, decodedSemanticID)
 	if selectorErr != nil {
 		response := newAPIErrorResponse(selectorErr, http.StatusInternalServerError, operation, "BuildAuthorizedSelectors")
-		return ctx, &response, selectorErr
+		return ctx, nil, &response, selectorErr
 	}
-	return ctx, nil, nil
+	return ctx, decodedSemanticID, nil, nil
 }
 
 func submodelPageErrorResponse(err error, operation string) gen.ImplResponse {
+	if common.IsErrServiceUnavailable(err) {
+		return newAPIErrorResponse(err, http.StatusServiceUnavailable, operation, "ProjectionUnavailable")
+	}
 	if persistencepostgresql.IsSubmodelPageElementsError(err) {
 		if common.IsErrNotFound(err) || errors.Is(err, sql.ErrNoRows) {
 			return newAPIErrorResponse(err, http.StatusNotFound, operation, "SubmodelNotFound")

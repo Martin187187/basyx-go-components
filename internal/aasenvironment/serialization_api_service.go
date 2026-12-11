@@ -101,6 +101,7 @@ type SerializationFileDownload struct {
 type SerializationAPIService struct {
 	persistence *Persistence
 	stager      common.UploadStager
+	protected   *protectedSerialization
 }
 
 // NewSerializationAPIService creates a serialization service bound to the
@@ -160,6 +161,9 @@ func (s *SerializationAPIService) GenerateSerializationByIds(ctx context.Context
 
 	staged, packageParts, stageErr := s.stageEnvironment(ctx, request, format)
 	if stageErr != nil {
+		if s.protected != nil && common.IsErrServiceUnavailable(stageErr) {
+			return common.NewErrorResponse(stageErr, http.StatusServiceUnavailable, componentName, operation, "StageEnvironment"), nil
+		}
 		return errorResponseForOperation(stageErr, operation, "StageEnvironment"), nil
 	}
 
@@ -175,7 +179,12 @@ func (s *SerializationAPIService) GenerateSerializationByIds(ctx context.Context
 	download, packageErr := newAASXSerializationDownload(ctx, staged, packageParts, format, contentType)
 	if packageErr != nil {
 		_ = staged.Close()
+		packageParts.closeSnapshot()
 		return errorResponseForOperation(packageErr, operation, "ValidateAASXLimits"), nil
+	}
+	download.Close = func() error {
+		defer packageParts.closeSnapshot()
+		return staged.Close()
 	}
 	return model.Response(http.StatusOK, download), nil
 }
@@ -279,6 +288,9 @@ func resolveSerializationFormat(contentType string) (serializationFormat, error)
 // consumed by the stager, so at most one identifiable is held in memory and the
 // staged size is limited by the configured maximum part size.
 func (s *SerializationAPIService) stageEnvironment(ctx context.Context, request serializationRequest, format serializationFormat) (common.StagedUpload, *serializationPackageParts, error) {
+	if s != nil && s.protected != nil {
+		return s.stageProtectedEnvironment(ctx, request, format)
+	}
 	if s == nil || s.persistence == nil || s.stager == nil {
 		return nil, nil, common.NewInternalServerError("AASENV-STAGEENV-NILSERVICE persistence and upload stager are required")
 	}
@@ -291,10 +303,17 @@ func (s *SerializationAPIService) stageEnvironment(ctx context.Context, request 
 		return nil, nil, partsErr
 	}
 
+	staged, err := s.stageSerialization(ctx, maximum, func(destination io.Writer) error {
+		return s.streamEnvironment(ctx, request, format.specContentType, packageParts, destination)
+	})
+	return staged, packageParts, err
+}
+
+func (s *SerializationAPIService) stageSerialization(ctx context.Context, maximum int64, stream func(io.Writer) error) (common.StagedUpload, error) {
 	reader, writer := io.Pipe()
 	streamResult := make(chan error, 1)
 	go func() {
-		err := s.streamEnvironment(ctx, request, format.specContentType, packageParts, writer)
+		err := stream(writer)
 		_ = writer.CloseWithError(err)
 		streamResult <- err
 	}()
@@ -306,9 +325,9 @@ func (s *SerializationAPIService) stageEnvironment(ctx context.Context, request 
 		if staged != nil {
 			_ = staged.Close()
 		}
-		return nil, nil, err
+		return nil, err
 	}
-	return staged, packageParts, nil
+	return staged, nil
 }
 
 // resolveEnvironmentStagingError prefers the producer error, which carries the
@@ -405,6 +424,13 @@ func streamConceptDescriptions(ctx context.Context, lookup conceptDescriptionLoo
 	ctx, err := auth.EnvironmentResourceContext(ctx, auth.SemanticResourceCD)
 	if err != nil {
 		return err
+	}
+	return streamSerializationConcepts(ctx, lookup, references, writer)
+}
+
+func streamSerializationConcepts(ctx context.Context, lookup conceptDescriptionLookup, references *conceptDescriptionReferences, writer environmentStreamWriter) error {
+	if references == nil {
+		return nil
 	}
 	for index := 0; index < len(references.ids); index++ {
 		conceptDescription, getErr := lookup(ctx, references.ids[index])

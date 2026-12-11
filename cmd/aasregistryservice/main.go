@@ -35,6 +35,7 @@ import (
 	"net/http"
 	"os"
 
+	"github.com/eclipse-basyx/basyx-go-components/internal/aasregistry"
 	aasregistryapi "github.com/eclipse-basyx/basyx-go-components/internal/aasregistry/api"
 	aasregistrydatabase "github.com/eclipse-basyx/basyx-go-components/internal/aasregistry/persistence"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
@@ -43,6 +44,8 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/abacpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/protectedservice"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/rebac"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/telemetry"
 	apis "github.com/eclipse-basyx/basyx-go-components/pkg/aasregistryapi"
@@ -75,10 +78,26 @@ func runServer(ctx context.Context, configPath string) error {
 		Immutability:         cfg.History.Immutability,
 		AuditIdentityMode:    cfg.History.AuditIdentityMode,
 	})
+	commonmodel.SetSupportsSingularSupplementalSemanticId(cfg.General.SupportsSingularSupplementalSemanticId)
+	descCtrl := apis.NewDescriptionAPIAPIController(aasregistryapi.NewDescriptionAPIAPIService())
+	if cfg.PolicyEnforcementEnabled {
+		return protectedservice.Run(ctx, cfg, "aasregistryservice", "AASREG", "AASRegistryService", func(routes protectedservice.Routes) (func(), error) {
+			routes.MountVerification(cfg, 0)
+			description := descCtrl.Routes()["GetSelfDescription"]
+			if err := routes.MountDescription(description.Method, description.Pattern, description.HandlerFunc); err != nil {
+				return nil, err
+			}
+			return routes.WithWriter(cfg, "aasregistryservice", func(writer *dbpolicy.Writer) error {
+				if err := aasregistry.MountProtectedBulk(ctx, cfg, routes, writer, false); err != nil {
+					return err
+				}
+				return aasregistry.MountProtected(cfg, routes, writer)
+			})
+		})
+	}
 	if err = history.ConfigureEvidence(ctx, cfg.History.Evidence); err != nil {
 		return err
 	}
-	commonmodel.SetSupportsSingularSupplementalSemanticId(cfg.General.SupportsSingularSupplementalSemanticId)
 
 	r := chi.NewRouter()
 
@@ -95,7 +114,7 @@ func runServer(ctx context.Context, configPath string) error {
 
 	slog.InfoContext(ctx, "connecting to PostgreSQL")
 
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "aasregistryservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg, "aasregistryservice", common.CURRENT_DATABASE_VERSION)
 	if err != nil {
 		slog.ErrorContext(ctx, "database connection failed", "error.code", "AASREGISTRY-DB-CONNECT", "error", err)
 		return err
@@ -126,9 +145,6 @@ func runServer(ctx context.Context, configPath string) error {
 	}
 	bulkSvc := aasregistryapi.NewBulkService(smSvc, bulkManager)
 	bulkHandler := aasregistryapi.NewBulkHTTPHandler(bulkSvc)
-
-	descSvc := aasregistryapi.NewDescriptionAPIAPIService()
-	descCtrl := apis.NewDescriptionAPIAPIController(descSvc)
 
 	base := common.NormalizeBasePath(cfg.Server.ContextPath)
 

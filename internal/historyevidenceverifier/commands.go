@@ -73,7 +73,7 @@ func verifyEvidence(ctx context.Context, cfg *common.Config, db *sql.DB, options
 	if options.mutationEvidence {
 		return verifyMutationEvidence(ctx, cfg, db, options, stdout)
 	}
-	if options.reBACAudit {
+	if options.reBACAudit || options.reBACArchive {
 		return verifyReBACAudit(ctx, cfg, db, options, stdout)
 	}
 	verifyOptions, err := buildVerifyOptions(ctx, cfg, options)
@@ -124,7 +124,13 @@ func verifyReBACAudit(ctx context.Context, cfg *common.Config, db *sql.DB, optio
 	if s3Store != nil {
 		store = s3Store
 	}
-	report, err := rebac.VerifyAuditTrail(ctx, db, store, strings.ToLower(strings.TrimSpace(options.expectedHeadHash)))
+	expected := strings.ToLower(strings.TrimSpace(options.expectedHeadHash))
+	var report rebac.AuditVerification
+	if options.reBACArchive {
+		report, err = rebac.VerifyArchivedAuditTrail(ctx, db, store, expected)
+	} else {
+		report, err = rebac.VerifyAuditTrail(ctx, db, store, expected)
+	}
 	if err != nil {
 		return err
 	}
