@@ -27,6 +27,7 @@ package common
 
 import (
 	"database/sql"
+	"errors"
 
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/conditional"
 )
@@ -57,20 +58,13 @@ func RollbackTransaction(tx *sql.Tx) error {
 // CommitError wraps a CommitTransaction error with an error code. Failed or
 // missing preconditions keep their type, so they are answered with 412 or 428.
 func CommitError(code string, err error) error {
+	if errors.Is(err, conditional.ErrStaleComposite) {
+		return NewErrConflict(code + " " + err.Error())
+	}
 	if conditional.IsPreconditionError(err) {
 		return err
 	}
 	return NewInternalServerError(code + " " + err.Error())
-}
-
-// IsErrPreconditionFailed reports whether err is a failed precondition (412).
-func IsErrPreconditionFailed(err error) bool {
-	return conditional.IsPreconditionFailed(err)
-}
-
-// IsErrPreconditionRequired reports whether err is a missing precondition (428).
-func IsErrPreconditionRequired(err error) bool {
-	return conditional.IsPreconditionRequired(err)
 }
 
 // NewConditionalGuard creates the conditional request guard of a service.

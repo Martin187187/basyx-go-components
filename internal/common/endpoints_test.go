@@ -99,22 +99,30 @@ func TestAddHealthEndpointWithProbe_ReturnsServiceUnavailableOnProbeFailure(t *t
 }
 
 func TestVerifyPayload_RawJSON(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/verify", strings.NewReader(`{"assetAdministrationShells":[],"submodels":[],"conceptDescriptions":[]}`))
-	req.Header.Set("Content-Type", "application/json")
-
-	result, err := VerifyPayload(req)
-	if err != nil {
-		t.Fatalf("expected no error, got %v", err)
+	cases := []struct {
+		name         string
+		body         string
+		valid        bool
+		messageCount int
+	}{
+		{name: "omitted lists", body: `{}`, valid: true},
+		{name: "explicit empty lists", body: `{"assetAdministrationShells":[],"submodels":[],"conceptDescriptions":[]}`, messageCount: 3},
 	}
-
-	if format, ok := result["format"].(string); !ok || format != "json" {
-		t.Fatalf("expected format json, got %#v", result["format"])
-	}
-	if _, ok := result["valid"].(bool); !ok {
-		t.Fatalf("expected valid boolean field, got %#v", result["valid"])
-	}
-	if _, ok := result["messages"].([]string); !ok {
-		t.Fatalf("expected messages []string field, got %#v", result["messages"])
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/verify", strings.NewReader(test.body))
+			req.Header.Set("Content-Type", "application/json")
+			result, err := VerifyPayload(req)
+			if err != nil {
+				t.Fatalf("expected a verification result, got %v", err)
+			}
+			if result["format"] != "json" || result["valid"] != test.valid {
+				t.Fatalf("expected a JSON verification result with valid=%t, got %#v", test.valid, result)
+			}
+			if messages, ok := result["messages"].([]string); !ok || len(messages) != test.messageCount {
+				t.Fatalf("expected %d validation messages, got %#v", test.messageCount, result["messages"])
+			}
+		})
 	}
 }
 

@@ -72,10 +72,10 @@ const measured = groups.map(group => {
     { cwd: root, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }));
   return { ...group, files, physicalLines: files.reduce((sum, file) => sum + file.physicalLines, 0) };
 });
-const goFiles = ["cmd/submodelrepositoryservice/database_authorization.go", ...walk("internal/submodelrepository/rlspv")]
+const goFiles = ["examples/BaSyxRLSPVExample/cmd/main.go", ...walk("internal/submodelrepository/rlspv")]
   .filter(file => file.endsWith(".go") && !file.endsWith("_test.go"));
 const newGo = countFiles(goFiles, file => fs.readFileSync(path.join(root, file), "utf8"));
-const newSQL = countFiles(["database/patches/1_2_4.sql"],
+const newSQL = countFiles(["examples/BaSyxRLSPVExample/fixture.sql"],
   file => fs.readFileSync(path.join(root, file), "utf8"));
 const entryPoint = "cmd/submodelrepositoryservice/main.go";
 const entryDiff = execFileSync("git", ["diff", "--numstat", base, "--", entryPoint],

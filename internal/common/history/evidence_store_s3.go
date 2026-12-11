@@ -391,6 +391,27 @@ func (store *S3EvidenceStore) objectKey(rawKey string) string {
 	return path.Join(store.cfg.Prefix, key)
 }
 
+// S3VersionInventory is the read-only portion of the S3 client used for operator inspection.
+type S3VersionInventory interface {
+	s3.ListObjectVersionsAPIClient
+	HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
+}
+
+// VersionInventory exposes only version listing and metadata inspection for the configured evidence bucket.
+func (store *S3EvidenceStore) VersionInventory() S3VersionInventory { return store.client }
+
+// PlanArtifact returns the provider location, hash and retention that a recorder must durably journal before a PUT.
+func (store *S3EvidenceStore) PlanArtifact(artifact EvidenceArtifact) (*EvidenceReceipt, error) {
+	if store == nil || store.objectKey(artifact.ObjectKey) == "" {
+		return nil, fmt.Errorf("HISTORY-EVIDENCE-S3-PLAN object key required")
+	}
+	planned := store.receiptForArtifact(store.objectKey(artifact.ObjectKey), artifact)
+	if planned.RetentionMode == "" || planned.RetainUntil == nil {
+		return nil, fmt.Errorf("HISTORY-EVIDENCE-S3-PLAN retention required")
+	}
+	return planned, nil
+}
+
 func (store *S3EvidenceStore) receiptForArtifact(objectKey string, artifact EvidenceArtifact) *EvidenceReceipt {
 	return store.receiptForReader(objectKey, artifact, int64(len(artifact.Data)), SHA256Hex(artifact.Data))
 }

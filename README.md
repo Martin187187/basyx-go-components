@@ -56,13 +56,13 @@ BaSyx Go Components is an open-source implementation of the Eclipse BaSyx framew
 
 ## 2. Architecture Overview
 
-The project is composed of DB-backed microservices for AAS and Submodel registries, AAS and Submodel repositories, AAS Environment, Discovery, Digital Twin Registry, AASX file server, Concept Description Repository, Company Lookup, and DPP API. The BaSyx Configuration Service initializes and migrates the PostgreSQL schema, and `historyevidenceverifier` supports operational history-evidence checks. Security is enforced via OIDC and ABAC middleware. See [docu/developer/security_architecture.md](docu/developer/security_architecture.md) for a detailed flow and architecture diagram.
+The project is composed of DB-backed microservices for AAS and Submodel registries, AAS and Submodel repositories, AAS Environment, Discovery, Digital Twin Registry, AASX file server, Concept Description Repository, Company Lookup, and DPP API. The BaSyx Configuration Service initializes and migrates the PostgreSQL schema, and `historyevidenceverifier` supports operational history-evidence checks. Participating services enforce security through OIDC and ABAC middleware. Standalone Company Lookup exposes its five company operations publicly. See [docu/developer/security_architecture.md](docu/developer/security_architecture.md) for a detailed flow and architecture diagram.
 
 ## 3. Setup & Installation
 
 ### Prerequisites
 
-- Go >= 1.27.3
+- Go >= 1.27.5
 - Docker & Docker Compose
 - PostgreSQL 16 or newer (for local development)
 

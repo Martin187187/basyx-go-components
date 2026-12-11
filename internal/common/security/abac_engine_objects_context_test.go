@@ -81,3 +81,15 @@ func TestObjectContextExcludesDescriptorReferableAndFragment(t *testing.T) {
 	require.True(t, matchObjects(objects[:1], "/submodel-descriptors", "", nil).access)
 	require.True(t, matchObjects(objects[1:2], "/submodels/a/submodel-elements/Value", "", nil).access)
 }
+
+func matchObjects(items []grammar.ObjectItem, requestPath, basePath string, scope *objectMatchContext) AccessWithLE {
+	rules := []materializedRule{{objs: items}}
+	if err := prepareRuleRoutes(rules, basePath); err != nil {
+		return AccessWithLE{}
+	}
+	return rules[0].routes.match(requestPath, basePath, scope)
+}
+
+func matchRouteObjectsObjItem(items []grammar.ObjectItem, requestPath, basePath string) AccessWithLE {
+	return matchObjects(items, requestPath, basePath, nil)
+}

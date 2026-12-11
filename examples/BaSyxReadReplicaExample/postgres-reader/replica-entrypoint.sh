@@ -31,7 +31,7 @@ query_primary() {
 
 prepare_replication_slot() {
   local slot_state
-  slot_state="$(query_primary "SELECT COALESCE(invalidation_reason, 'valid') FROM pg_replication_slots WHERE slot_name = '${replication_slot}' AND slot_type = 'physical'")"
+  slot_state="$(query_primary "SELECT COALESCE(to_jsonb(s)->>'invalidation_reason', CASE WHEN wal_status='lost' THEN 'wal_removed' ELSE 'valid' END) FROM pg_replication_slots AS s WHERE slot_name = '${replication_slot}' AND slot_type = 'physical'")"
 
   if [[ -z "${slot_state}" ]]; then
     query_primary "SELECT pg_create_physical_replication_slot('${replication_slot}', true)" >/dev/null

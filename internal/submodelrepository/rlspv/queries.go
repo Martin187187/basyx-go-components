@@ -29,6 +29,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/FriedJannik/aas-go-sdk/stringification"
 	"github.com/FriedJannik/aas-go-sdk/types"
@@ -81,12 +82,7 @@ func (s *Store) ListSubmodels(ctx context.Context) ([]Submodel, error) {
 		if err != nil {
 			return err
 		}
-		for index := range result {
-			if err = loadSubmodelTree(ctx, tx, &result[index]); err != nil {
-				return err
-			}
-		}
-		return nil
+		return loadSubmodelListTrees(ctx, tx, result)
 	})
 	return result, err
 }
@@ -111,6 +107,41 @@ func selectSubmodelHeaders(ctx context.Context, tx *sql.Tx) ([]Submodel, error) 
 		result = append(result, item)
 	}
 	return result, wrapRowsError(rows.Err())
+}
+
+func loadSubmodelListTrees(ctx context.Context, tx *sql.Tx, items []Submodel) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]string, len(items))
+	for index := range items {
+		ids[index] = items[index].ID
+	}
+	headers := dialect.From("aas_read.submodels").Select("id").Where(goqu.C("id").In(ids))
+	perRoot := dialect.From("aas_read.elements").Where(goqu.C("submodel_id").Eq(goqu.I("headers.id"))).
+		Limit(maxElements + 1)
+	query := orderedElementRows(dialect.From(headers.As("headers")).
+		CrossJoin(goqu.Lateral(perRoot).As("elements")))
+
+	bySubmodel := make(map[string][]Element, len(items))
+	err := readElementRows(ctx, tx, query, func(element Element) error {
+		if len(bySubmodel[element.SubmodelID]) == maxElements {
+			return ErrTooLarge
+		}
+		bySubmodel[element.SubmodelID] = append(bySubmodel[element.SubmodelID], element)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for index := range items {
+		item := &items[index]
+		item.Elements, err = buildHierarchy(item.authID, bySubmodel[item.ID])
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetSubmodel builds a hierarchy entirely from protected-view rows.
@@ -150,6 +181,48 @@ func loadSubmodelTree(ctx context.Context, tx *sql.Tx, item *Submodel) error {
 	}
 	item.Elements, err = buildHierarchy(item.authID, elements)
 	return err
+}
+
+// GetElement selects one authorized path and its visible descendants.
+func (s *Store) GetElement(ctx context.Context, id, path string) (*Node, error) {
+	var result *Node
+	err := s.read(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if path == "" || len(path) > 2048 || strings.Count(path, ".") >= 32 {
+			if _, err := selectSubmodelHeader(ctx, tx, id); err != nil {
+				return err
+			}
+			return errBadRequest
+		}
+		elements, err := collectElements(ctx, tx, elementSubtreeQuery(id, path))
+		if err != nil {
+			return err
+		}
+		if len(elements) == 0 {
+			return ErrNotFound
+		}
+		root := elements[0]
+		node := elementNode(root)
+		if node.ModelType == "SubmodelElementCollection" {
+			node.Value, err = buildHierarchy(root.AuthID, elements[1:])
+		}
+		result = node
+		return err
+	})
+	return result, err
+}
+
+func elementSubtreeQuery(id, path string) *goqu.SelectDataset {
+	scoped := elementColumns(filteredElements(Filter{SubmodelID: id})).SelectAppend("idshort_path")
+	target := scoped.Where(goqu.C("idshort_path").Eq(path))
+	targetCollection := dialect.From("target").Select("auth_id").
+		Where(goqu.C("model_type").Eq(int(types.ModelTypeSubmodelElementCollection)))
+	// Under bytewise ordering, [path+".", path+"/") contains exactly the dot descendants.
+	key := goqu.C("idshort_path").Collate(goqu.C("C"))
+	descendants := scoped.Where(key.Gte(path+"."), key.Lt(path+"/"), goqu.Exists(targetCollection))
+	rootAndChildren := dialect.From("target").UnionAll(descendants)
+	bounded := dialect.From(rootAndChildren.As("subtree")).Limit(maxElements + 1)
+	return orderedElementRows(dialect.From(bounded.As("bounded")).With("target", target).
+		Order(goqu.L("?", goqu.C("idshort_path").Eq(path)).Desc()))
 }
 
 // QueryElements applies caller filters to the protected representation.
@@ -200,30 +273,52 @@ func filteredElements(filter Filter) *goqu.SelectDataset {
 }
 
 func selectElements(ctx context.Context, tx *sql.Tx, filter Filter) ([]Element, error) {
-	query, args, err := filteredElements(filter).
-		Select("auth_id", "submodel_id", "parent_auth_id", "id_short", "model_type", "value_type", "value").
-		Order(goqu.C("idshort_path").Asc(), goqu.C("auth_id").Asc()).
-		Limit(maxElements + 1).Prepared(true).ToSQL()
+	return collectElements(ctx, tx, orderedElementRows(filteredElements(filter)).Limit(maxElements+1))
+}
+
+func orderedElementRows(query *goqu.SelectDataset) *goqu.SelectDataset {
+	return elementColumns(query).OrderAppend(goqu.C("idshort_path").Asc(), goqu.C("auth_id").Asc())
+}
+
+func elementColumns(query *goqu.SelectDataset) *goqu.SelectDataset {
+	return query.Select("auth_id", "submodel_id", "parent_auth_id", "id_short", "model_type", "value_type", "value")
+}
+
+func collectElements(ctx context.Context, tx *sql.Tx, query *goqu.SelectDataset) ([]Element, error) {
+	elements := make([]Element, 0)
+	err := readElementRows(ctx, tx, query, func(element Element) error {
+		if len(elements) == maxElements {
+			return ErrTooLarge
+		}
+		elements = append(elements, element)
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("RLS-PV-ELEMENTS-QUERY: %w", err)
+		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, query, args...)
+	return elements, nil
+}
+
+func readElementRows(ctx context.Context, tx *sql.Tx, dataset *goqu.SelectDataset, visit func(Element) error) error {
+	query, args, err := dataset.Prepared(true).ToSQL()
 	if err != nil {
-		return nil, fmt.Errorf("RLS-PV-ELEMENTS-EXECUTE: %w", err)
+		return fmt.Errorf("RLS-PV-ELEMENTS-QUERY: %w", err)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...) // #nosec G701 -- prepared GOQU dataset binds all caller-supplied values.
+	if err != nil {
+		return fmt.Errorf("RLS-PV-ELEMENTS-EXECUTE: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	elements := make([]Element, 0)
 	for rows.Next() {
 		element, err := scanElement(rows)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		elements = append(elements, element)
+		if err = visit(element); err != nil {
+			return err
+		}
 	}
-	if len(elements) > maxElements {
-		return nil, ErrTooLarge
-	}
-	return elements, wrapRowsError(rows.Err())
+	return wrapRowsError(rows.Err())
 }
 
 func scanElement(rows *sql.Rows) (Element, error) {
@@ -259,13 +354,7 @@ func buildHierarchy(root string, elements []Element) ([]*Node, error) {
 	result := make([]*Node, 0)
 	nodes := make(map[string]*Node, len(elements))
 	for _, element := range elements {
-		node := &Node{ModelType: element.ModelType, IDShort: element.IDShort, ValueType: element.ValueType}
-		if element.ModelType == "SubmodelElementCollection" {
-			node.Value = []*Node{}
-		} else if element.Value != nil {
-			node.Value = *element.Value
-		}
-		nodes[element.AuthID] = node
+		nodes[element.AuthID] = elementNode(element)
 	}
 	for _, element := range elements {
 		node := nodes[element.AuthID]
@@ -280,4 +369,14 @@ func buildHierarchy(root string, elements []Element) ([]*Node, error) {
 		parent.Value = append(parent.Value.([]*Node), node)
 	}
 	return result, nil
+}
+
+func elementNode(element Element) *Node {
+	node := &Node{ModelType: element.ModelType, IDShort: element.IDShort, ValueType: element.ValueType}
+	if element.ModelType == "SubmodelElementCollection" {
+		node.Value = []*Node{}
+	} else if element.Value != nil {
+		node.Value = *element.Value
+	}
+	return node
 }

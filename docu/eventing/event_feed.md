@@ -22,6 +22,28 @@ path, so event sources and schema links work for your clients behind a proxy.
 The deployment requires database schema `v1.2.0` or later; run the configuration
 service to apply migrations before starting the hosting service.
 
+## Read retained events with database policy enforcement
+
+Use `eventing.feed.retainedReadEnabled` or `BASYX_EVENTING_FEED_RETAINED_READ_ENABLED=true`
+on AAS Environment, AAS Repository, or Submodel Repository to serve the previously
+published archive under the active database policy scope. Use this profile with
+database policy enforcement enabled and live eventing and outbound transports
+disabled. The REST feed, capabilities document, and embedded schemas remain
+available under the hosting service's READ policies.
+
+The retained profile has no local event publisher or retention worker. It serves
+published events within the configured maximum age. API writes in this profile
+produce no new feed entries. Operators must qualify the live producer and
+maintenance profile before enabling the live feed on database enforcement.
+
+Each event requires complete READ authority over its subject and captured Shell
+owners through the hosting service's available root routes. Environment can
+authorize both Shells and Submodels. The stand-alone repositories authorize the
+roots served by that repository. Missing provenance conceals the affected
+events. The new cursor carries the most recent event admitted in publication order.
+Older cursors continue while their retained anchor can still be read. An
+unreadable event ID gives the same polling response as a missing ID.
+
 ## Read events
 
 These endpoints are relative to your service's API base path:

@@ -41,8 +41,11 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/abacpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/protectedservice"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/rebac"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/telemetry"
+	"github.com/eclipse-basyx/basyx-go-components/internal/conceptdescriptionrepository"
 	"github.com/eclipse-basyx/basyx-go-components/internal/conceptdescriptionrepository/api"
 	"github.com/eclipse-basyx/basyx-go-components/internal/conceptdescriptionrepository/persistence"
 	openapi "github.com/eclipse-basyx/basyx-go-components/pkg/conceptdescriptionrepositoryapi/go"
@@ -75,6 +78,19 @@ func runServer(ctx context.Context, configPath string) error {
 		Immutability:         cfg.History.Immutability,
 		AuditIdentityMode:    cfg.History.AuditIdentityMode,
 	})
+	descCtrl := openapi.NewDescriptionAPIAPIController(api.NewDescriptionAPIAPIService())
+	if cfg.PolicyEnforcementEnabled {
+		return protectedservice.Run(ctx, cfg, "conceptdescriptionrepositoryservice", "CDREPO", "ConceptDescriptionRepositoryService", func(routes protectedservice.Routes) (func(), error) {
+			routes.MountVerification(cfg, 0)
+			description := descCtrl.Routes()["GetSelfDescription"]
+			if err := routes.MountDescription(description.Method, description.Pattern, description.HandlerFunc); err != nil {
+				return nil, err
+			}
+			return routes.WithWriter(cfg, "conceptdescriptionrepositoryservice", func(writer *dbpolicy.Writer) error {
+				return conceptdescriptionrepository.MountProtected(cfg, routes, writer)
+			})
+		})
+	}
 	if err = history.ConfigureEvidence(ctx, cfg.History.Evidence); err != nil {
 		return err
 	}
@@ -97,7 +113,7 @@ func runServer(ctx context.Context, configPath string) error {
 	// Instantiate generated services & controllers
 	// ==== Concept Description Repository Service ====
 
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "conceptdescriptionrepositoryservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg, "conceptdescriptionrepositoryservice", common.CURRENT_DATABASE_VERSION)
 	if err != nil {
 		return err
 	}
@@ -118,10 +134,6 @@ func runServer(ctx context.Context, configPath string) error {
 
 	cdSvc := api.NewConceptDescriptionRepositoryAPIAPIService(cdDatabase)
 	cdCtrl := openapi.NewConceptDescriptionRepositoryAPIAPIController(cdSvc, "", cfg.Server.StrictVerification)
-
-	// ==== Description Service ====
-	descSvc := api.NewDescriptionAPIAPIService()
-	descCtrl := openapi.NewDescriptionAPIAPIController(descSvc)
 
 	base := common.NormalizeBasePath(cfg.Server.ContextPath)
 

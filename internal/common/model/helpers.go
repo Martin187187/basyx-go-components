@@ -102,6 +102,29 @@ func SetSafeDownloadHeaders(wHeader http.Header, filename, contentType string) {
 	wHeader.Set("Content-Disposition", contentDisposition)
 }
 
+// StreamDownload owns a download body until the response encoder closes it.
+type StreamDownload struct {
+	Content     io.ReadCloser
+	ContentType string
+	Filename    string
+}
+
+// WriteStreamDownload sends an authorized download and closes it even when the response ends early.
+func WriteStreamDownload(w http.ResponseWriter, body StreamDownload, status *int) error {
+	if body.Content == nil {
+		return errors.New("COMMON-DOWNLOAD-NILCONTENT download stream is required")
+	}
+	defer func() { _ = body.Content.Close() }()
+	SetSafeDownloadHeaders(w.Header(), body.Filename, body.ContentType)
+	code := http.StatusOK
+	if status != nil {
+		code = *status
+	}
+	w.WriteHeader(code)
+	_, err := io.Copy(w, body.Content)
+	return err
+}
+
 // ResponseWithHeaders builds an ImplResponse and converts a Location header into a Redirect payload
 // so the encoder can set the Location header on the actual HTTP response.
 func ResponseWithHeaders(code int, payload interface{}, headers map[string]string) ImplResponse {

@@ -123,6 +123,9 @@ func writeHealthResponse(w http.ResponseWriter, statusCode int, body map[string]
 	}
 }
 
+// VerificationPath names the submitted-package verification endpoint.
+const VerificationPath = "/verify"
+
 // AddVerificationEndpoint registers POST /verify relative to the provided API router.
 // The endpoint accepts JSON, XML, or AASX and verifies it against the AAS meta
 // model. Callers must provide the service API router so configured security
@@ -133,7 +136,12 @@ func writeHealthResponse(w http.ResponseWriter, statusCode int, body map[string]
 //   - config: Process configuration providing upload and AASX expansion limits.
 //   - stagers: Optional external seekable-storage provider for bounded AASX verification.
 func AddVerificationEndpoint(r chi.Router, config *Config, stagers ...UploadStager) {
-	r.Post("/verify", func(w http.ResponseWriter, r *http.Request) {
+	r.Post(VerificationPath, VerificationHandler(config, stagers...))
+}
+
+// VerificationHandler parses and verifies a submitted package with its configured limits.
+func VerificationHandler(config *Config, stagers ...UploadStager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		maxPayloadBytes := verificationMaxPayloadBytes(config)
 		maxRequestBytes := maxPayloadBytes
 		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "multipart/form-data") {
@@ -195,7 +203,7 @@ func AddVerificationEndpoint(r chi.Router, config *Config, stagers ...UploadStag
 		if _, err = w.Write(responsePayload); err != nil {
 			slog.ErrorContext(r.Context(), "verification response write failed", "error.code", "COMMON-VERIFY-PAYLOAD-WRITE", "error", err)
 		}
-	})
+	}
 }
 
 func verifyStagedRequest(w http.ResponseWriter, r *http.Request, stager UploadStager, maximum int64) (map[string]interface{}, error) {

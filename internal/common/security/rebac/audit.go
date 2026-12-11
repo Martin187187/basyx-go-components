@@ -152,6 +152,49 @@ func (c *Coordinator) audit(ctx context.Context, tx *sql.Tx, eventType string, o
 	return nil
 }
 
+// finishPendingAudit archives the database-produced event before completing its originating transaction.
+func (c *Coordinator) finishPendingAudit(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var raw []byte
+	_, err := queryRowDataset(ctx, tx, "REBAC-SCOPED-AUDIT", dialect.Select(goqu.Func("basyx_enforcement.scoped_audit_event")), &raw)
+	if err != nil || len(raw) == 0 {
+		return false, err
+	}
+	var event AuditEvent
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return false, fmt.Errorf("REBAC-SCOPED-DECODE: %w", err)
+	}
+	return true, c.completeScopedEvent(ctx, tx, event)
+}
+
+func (c *Coordinator) completeScopedEvent(ctx context.Context, tx *sql.Tx, event AuditEvent) error {
+	err := CompleteScopedAudit(ctx, tx, event)
+	if err == nil {
+		c.countChange(ctx, event.Type)
+	}
+	return err
+}
+
+// CompleteScopedAudit verifies and archives a database-produced event before its grant or administrator change can commit.
+func CompleteScopedAudit(ctx context.Context, tx *sql.Tx, event AuditEvent) error {
+	hash, err := event.computeHash()
+	if err != nil || hash != event.Hash {
+		return fmt.Errorf("REBAC-SCOPED-AUDITHASH database event cannot be verified")
+	}
+	receipt, err := archiveAuditEvent(ctx, event)
+	if err != nil {
+		return err
+	}
+	_, err = execSelect(ctx, tx, "REBAC-SCOPED-COMPLETE", dialect.Select(goqu.Func("basyx_enforcement.complete_scoped_audit", goqu.Cast(goqu.V(nullableReceipt(receipt)), "jsonb"))).Prepared(true))
+	return err
+}
+
+func nullableReceipt(receipt json.RawMessage) any {
+	if len(receipt) == 0 {
+		return nil
+	}
+	return string(receipt)
+}
+
 // auditTarget appends an event of a management target. Element events carry
 // their idShort path, which the object key only contains as a digest.
 func (c *Coordinator) auditTarget(ctx context.Context, tx *sql.Tx, eventType string, target accessTarget, details map[string]any) error {
@@ -169,7 +212,17 @@ func (c *Coordinator) actor(ctx context.Context) string {
 }
 
 func lockAuditChain(ctx context.Context, tx *sql.Tx) error {
-	ds := dialect.Select(goqu.Func("pg_advisory_xact_lock", goqu.Func("hashtextextended", auditTable, int64(0))))
+	// Resolve the same audit table used by nextAuditPosition through the
+	// authenticated connection's search path, including legacy public tables.
+	scope := goqu.S("pg_catalog").Table("pg_namespace").As("ns")
+	relation := goqu.S("pg_catalog").Table("pg_class").As("relation")
+	namespace := goqu.I("ns.nspname")
+	key := dialect.From(relation).
+		Join(scope, goqu.On(goqu.I("relation.relnamespace").Eq(goqu.I("ns.oid")))).
+		Select(goqu.Func("concat", "basyx:rebac:audit:", namespace)).
+		Where(goqu.I("relation.oid").Eq(goqu.Func("to_regclass", auditTable)),
+			goqu.L("? ~ ?", namespace, "^basyx_rebac_[0-9a-f]{48}$"))
+	ds := dialect.Select(goqu.Func("pg_advisory_xact_lock", goqu.Func("hashtextextended", goqu.Func("coalesce", key, auditTable), int64(0))))
 	_, err := execSelect(ctx, tx, "REBAC-AUDIT-LOCK", ds)
 	return err
 }
@@ -179,12 +232,16 @@ func nextAuditPosition(ctx context.Context, tx *sql.Tx) (int64, string, error) {
 	head := dialect.From(auditTable).Select(goqu.C("event_hash")).Order(goqu.C("id").Desc()).Limit(1)
 	ds := dialect.Select(
 		goqu.Func("nextval", goqu.Func("pg_get_serial_sequence", auditTable, "id")),
-		goqu.Func("COALESCE", head, ""),
+		goqu.Func("COALESCE", head, auditOrigin().Select(goqu.C("event_hash")), ""),
 	).Prepared(true)
 	var id int64
 	var previous string
 	_, err := queryRowDataset(ctx, tx, "REBAC-AUDIT-POSITION", ds, &id, &previous)
 	return id, previous, err
+}
+
+func auditOrigin() *goqu.SelectDataset {
+	return dialect.From(goqu.Func("basyx_enforcement.audit_origin"))
 }
 
 func insertAuditEvent(ctx context.Context, tx *sql.Tx, event AuditEvent) error {
@@ -372,12 +429,36 @@ func VerifyAuditRange(ctx context.Context, q Queryer, store history.EvidenceStor
 	if err != nil || !report.Valid {
 		return report, err
 	}
-	ds := auditEventsQuery().Where(goqu.C("id").Gt(rng.AfterID)).Order(goqu.C("id").Asc())
+	return verifyAuditRows(ctx, q, store, rng, report, auditEventsQuery())
+}
+
+// VerifyArchivedAuditTrail replays the immutable pre-cutover chain from its
+// original genesis, including evidence receipts, in a single read-only snapshot.
+func VerifyArchivedAuditTrail(ctx context.Context, db *sql.DB, store history.EvidenceStore, expectedHead string) (AuditVerification, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return AuditVerification{}, fmt.Errorf("REBAC-ARCHIVE-BEGIN: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	meta := dialect.From(goqu.S("public").Table("basyxsystem")).Select("schema_version", "state", "enforcement_state").Order(goqu.C("identifier").Asc()).Limit(1)
+	var version, state, mode string
+	if _, err = queryRowDataset(ctx, tx, "REBAC-ARCHIVE-STATE", meta, &version, &state, &mode); err != nil {
+		return AuditVerification{}, err
+	}
+	if version != common.CURRENT_DATABASE_VERSION || state != "clean" || mode != common.EnforcementMigrated {
+		return AuditVerification{}, fmt.Errorf("REBAC-ARCHIVE-NOTREADY archive verification requires a completed cutover")
+	}
+	archived := auditEventsQuery().From(goqu.S("basyx_rebac_archive").Table(auditTable))
+	return verifyAuditRows(ctx, tx, store, AuditRange{ExpectedHead: expectedHead}, AuditVerification{Valid: true}, archived)
+}
+
+func verifyAuditRows(ctx context.Context, q Queryer, store history.EvidenceStore, rng AuditRange, report AuditVerification, rows *goqu.SelectDataset) (AuditVerification, error) {
+	ds := rows.Where(goqu.C("id").Gt(rng.AfterID)).Order(goqu.C("id").Asc())
 	if rng.Limit > 0 {
 		ds = ds.Limit(rng.Limit + 1)
 	}
 	report.Complete = true
-	err = streamAuditEvents(ctx, q, "REBAC-VERIFYAUDIT", ds.Prepared(true), func(event AuditEvent) error {
+	err := streamAuditEvents(ctx, q, "REBAC-VERIFYAUDIT", ds.Prepared(true), func(event AuditEvent) error {
 		if !report.Valid {
 			return nil
 		}
@@ -397,12 +478,17 @@ func VerifyAuditRange(ctx context.Context, q Queryer, store history.EvidenceStor
 // checkpoint event must still exist with the retained hash and content.
 func verifyAuditCheckpoint(ctx context.Context, q Queryer, rng AuditRange) (AuditVerification, error) {
 	report := AuditVerification{Valid: true}
-	if rng.AfterID == 0 {
+	_, err := queryRowDataset(ctx, q, "REBAC-VERIFYAUDIT-ORIGIN", auditOrigin().Select("id", "event_hash"),
+		&report.LastID, &report.HeadHash)
+	if err != nil {
+		return AuditVerification{}, err
+	}
+	if rng.AfterID == 0 || (rng.AfterID == report.LastID && rng.AfterHash == report.HeadHash) {
 		return report, nil
 	}
 	var checkpoint *AuditEvent
 	ds := auditEventsQuery().Where(goqu.C("id").Eq(rng.AfterID)).Prepared(true)
-	err := streamAuditEvents(ctx, q, "REBAC-VERIFYAUDIT-CHECKPOINT", ds, func(event AuditEvent) error {
+	err = streamAuditEvents(ctx, q, "REBAC-VERIFYAUDIT-CHECKPOINT", ds, func(event AuditEvent) error {
 		checkpoint = &event
 		return nil
 	})

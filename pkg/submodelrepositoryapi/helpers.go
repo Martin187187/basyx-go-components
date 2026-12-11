@@ -16,6 +16,7 @@ import (
 	"reflect"
 
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
+	"github.com/go-chi/chi/v5"
 )
 
 // Response return a ImplResponse struct filled
@@ -26,24 +27,10 @@ func Response(code int, body interface{}) ImplResponse {
 	}
 }
 
-// encodeIdentifierForPath encodes an identifier as base64url without padding for path usage.
-func encodeIdentifierForPath(identifier string) string {
-	if identifier == "" {
-		return ""
-	}
-
-	return base64.RawURLEncoding.EncodeToString([]byte(identifier))
-}
-
-// buildBaseLocation builds an absolute base URL from scheme, host, and configured context path.
-func (c *SubmodelRepositoryAPIAPIController) buildBaseLocation(r *http.Request) string {
-	return common.APIBaseLocation(r, c.contextPath)
-}
-
 // buildSubmodelLocationFromEncodedIdentifier builds the absolute location URL for a submodel resource
 // when the identifier already follows the encoded path contract.
 func (c *SubmodelRepositoryAPIAPIController) buildSubmodelLocationFromEncodedIdentifier(r *http.Request, encodedSubmodelIdentifier string) string {
-	baseLocation := c.buildBaseLocation(r)
+	baseLocation := common.APIBaseLocation(r, c.contextPath)
 	if baseLocation == "" {
 		return ""
 	}
@@ -56,21 +43,18 @@ func (c *SubmodelRepositoryAPIAPIController) buildSubmodelLocationFromEncodedIde
 // buildSubmodelLocationFromRawId builds the absolute location URL for a submodel resource
 // from a raw identifier by applying base64url path encoding once.
 func (c *SubmodelRepositoryAPIAPIController) buildSubmodelLocationFromRawId(r *http.Request, rawSubmodelID string) string {
-	return c.buildSubmodelLocationFromEncodedIdentifier(r, encodeIdentifierForPath(rawSubmodelID))
+	return c.buildSubmodelLocationFromEncodedIdentifier(r, base64.RawURLEncoding.EncodeToString([]byte(rawSubmodelID)))
 }
 
 // buildSubmodelElementLocationFromEncodedIdentifier builds the absolute location URL for a submodel element resource
 // when the submodel identifier already follows the encoded path contract.
 func (c *SubmodelRepositoryAPIAPIController) buildSubmodelElementLocationFromEncodedIdentifier(r *http.Request, encodedSubmodelIdentifier string, idShortPath string) string {
-	baseLocation := c.buildBaseLocation(r)
-	if baseLocation == "" {
+	submodelLocation := c.buildSubmodelLocationFromEncodedIdentifier(r, encodedSubmodelIdentifier)
+	if submodelLocation == "" {
 		return ""
 	}
 
-	escapedSubmodelID := url.PathEscape(encodedSubmodelIdentifier)
-	escapedIDShortPath := url.PathEscape(idShortPath)
-
-	return baseLocation + "/submodels/" + escapedSubmodelID + "/submodel-elements/" + escapedIDShortPath
+	return submodelLocation + "/submodel-elements/" + url.PathEscape(idShortPath)
 }
 
 func (c *SubmodelRepositoryAPIAPIController) contextualizeOperationRedirect(r *http.Request, body any) any {
@@ -81,19 +65,6 @@ func (c *SubmodelRepositoryAPIAPIController) contextualizeOperationRedirect(r *h
 
 	redirect.Location = common.ContextualizeAPIResourceLocation(r, redirect.Location, "/submodels/")
 	return redirect
-}
-
-// joinIDShortPath concatenates parent and child idShort segments using dot notation.
-func joinIDShortPath(parentPath string, childIDShort string) string {
-	if parentPath == "" {
-		return childIDShort
-	}
-
-	if childIDShort == "" {
-		return parentPath
-	}
-
-	return parentPath + "." + childIDShort
 }
 
 // IsZeroValue checks if the val is the zero-ed value.
@@ -132,4 +103,18 @@ func AssertRecurseValueRequired[T any](value reflect.Value, callback func(T) err
 		}
 	}
 	return nil
+}
+
+// routedIDShortPath returns the decoded idShortPath path parameter. It rejects
+// a missing value and a value that is not a concrete idShortPath.
+func routedIDShortPath(r *http.Request) (string, error) {
+	routed := chi.URLParam(r, "idShortPath")
+	if routed == "" {
+		return "", &RequiredError{"idShortPath"}
+	}
+	idShortPath, err := common.ParseRoutedIDShortPath(r, routed)
+	if err != nil {
+		return "", &ParsingError{Param: "idShortPath", Err: err}
+	}
+	return idShortPath, nil
 }

@@ -42,7 +42,8 @@ const (
 //
 // ReBAC extends ABAC as a strict union: a request is allowed when ABAC or
 // ReBAC allows it. Relationships are stored and evaluated in the BaSyx
-// PostgreSQL database; all services sharing a database share them.
+// PostgreSQL database. The legacy engine shares relationships across that database.
+// After scoped migration, services in the same policy scope share relationships.
 type ReBACConfig struct {
 	Enabled        bool     `mapstructure:"enabled" yaml:"enabled" json:"enabled"`
 	SubjectClaim   string   `mapstructure:"subjectClaim" yaml:"subjectClaim" json:"subjectClaim"`

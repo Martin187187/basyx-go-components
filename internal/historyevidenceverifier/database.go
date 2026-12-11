@@ -32,8 +32,11 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
 )
 
-func openDatabase(ctx context.Context, cfg *common.Config) (*sql.DB, error) {
-	return common.OpenPostgresWithSchemaValidation(ctx, cfg.Postgres, "historyevidenceverifier", common.CURRENT_DATABASE_VERSION)
+func openDatabase(ctx context.Context, cfg *common.Config, archive bool) (*sql.DB, error) {
+	if archive {
+		return common.OpenPostgres(ctx, cfg.Postgres, "historyevidenceverifier-archive")
+	}
+	return common.OpenPostgresWithSchemaValidation(ctx, cfg, "historyevidenceverifier", common.CURRENT_DATABASE_VERSION)
 }
 
 func closeDatabase(db *sql.DB) {

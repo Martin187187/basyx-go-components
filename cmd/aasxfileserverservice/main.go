@@ -47,6 +47,8 @@ import (
 	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/abacpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/protectedservice"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/rebac"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/telemetry"
 	openapi "github.com/eclipse-basyx/basyx-go-components/pkg/aasxfileserverapi/go"
@@ -81,6 +83,17 @@ func runServer(ctx context.Context, configPath string) error {
 	if err := commonmodel.SetVerificationMode(cfg.Server.StrictVerification); err != nil {
 		return err
 	}
+	if cfg.PolicyEnforcementEnabled {
+		return protectedservice.Run(ctx, cfg, "aasxfileserverservice", "AASX", "AASXFileServerService", func(routes protectedservice.Routes) (func(), error) {
+			routes.MountVerification(cfg, 0)
+			if _, err := mountProtectedDescription(routes); err != nil {
+				return nil, err
+			}
+			return routes.WithWriter(cfg, "aasxfileserverservice", func(writer *dbpolicy.Writer) error {
+				return mountProtectedPackages(ctx, cfg, routes, writer)
+			})
+		}, requireAsyncAuthentication(cfg.Server.ContextPath))
+	}
 
 	r := chi.NewRouter()
 	r.Use(common.ConfigMiddleware(cfg))
@@ -95,7 +108,7 @@ func runServer(ctx context.Context, configPath string) error {
 
 	slog.InfoContext(ctx, "connecting to PostgreSQL")
 
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "aasxfileserverservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg, "aasxfileserverservice", common.CURRENT_DATABASE_VERSION)
 	if err != nil {
 		slog.ErrorContext(ctx, "database connection failed", "error.code", "AASXFILES-DB-CONNECT", "error", err)
 		return err
@@ -170,6 +183,84 @@ func runServer(ctx context.Context, configPath string) error {
 	slog.InfoContext(ctx, "HTTP server starting", "address", addr, "context_path", cfg.Server.ContextPath)
 
 	return common.RunHTTPServer(ctx, "AASX", cfg.Server, r)
+}
+
+func mountProtectedPackages(ctx context.Context, cfg *common.Config, routes protectedservice.Routes, writer *dbpolicy.Writer) error {
+	backend, err := aasxpersistence.NewAASXFileServerDatabaseFromPools(routes.Control, routes.Control)
+	if err != nil {
+		return err
+	}
+	backend.SetProtectedReader(routes.Reader)
+	backend.SetProtectedWriter(writer)
+	service := aasxapi.NewAASXFileServerAPIAPIService(backend)
+	var options []openapi.AASXFileServerAPIAPIOption
+	if writer != nil {
+		options = append(options, openapi.WithAASXFileServerUploadStager(writer.StageAASXPackage, cfg.General.UploadMaxSizeBytes))
+	}
+	handlers := openapi.NewAASXFileServerAPIAPIController(service, "", options...).Routes()
+	routes.Runtime.RegisterIdentifierPage(dbpolicy.AASXPackageCollection)
+	if err = mountProtectedAASXOperation(cfg, routes, http.MethodGet, dbpolicy.AASXPackageCollection, handlers["GetAllAASXPackageIds"]); err != nil {
+		return err
+	}
+	const addressed = dbpolicy.AASXPackageCollection + "/{packageId}"
+	routes.Runtime.SetGuardedAdmission(http.MethodGet, addressed, routes.Reader.AASXPackageAdmission(routes.Control))
+	if err = mountProtectedAASXOperation(cfg, routes, http.MethodGet, addressed, handlers["GetAASXByPackageId"]); err != nil || writer == nil {
+		return err
+	}
+	routes.Runtime.SetGuardedAdmission(http.MethodPost, dbpolicy.AASXPackageCollection, writer.HasRepositoryCreateGrant)
+	if err = mountProtectedAASXOperation(cfg, routes, http.MethodPost, dbpolicy.AASXPackageCollection, handlers["PostAASXPackage"]); err != nil {
+		return err
+	}
+	routes.Runtime.SetGuardedAdmission(http.MethodPut, addressed, writer.HasAASXPackagePutGrant)
+	if err = mountProtectedAASXOperation(cfg, routes, http.MethodPut, addressed, handlers["PutAASXByPackageId"]); err != nil {
+		return err
+	}
+	routes.Runtime.SetGuardedAdmission(http.MethodDelete, addressed, writer.HasAASXPackageDeleteGrant)
+	if err = mountProtectedAASXOperation(cfg, routes, http.MethodDelete, addressed, handlers["DeleteAASXByPackageId"]); err != nil {
+		return err
+	}
+	return mountProtectedAASXAsync(ctx, cfg, routes, writer, backend)
+}
+
+func mountProtectedAASXAsync(ctx context.Context, cfg *common.Config, routes protectedservice.Routes, writer *dbpolicy.Writer, backend *aasxpersistence.AASXFileServerDatabase) error {
+	capacity := aasxAsyncExecutionCapacity(routes.Control.Stats().MaxOpenConnections)
+	if capacity == 0 {
+		return nil
+	}
+	jobs, err := writer.NewAASXAsyncJobs(ctx, capacity)
+	if err != nil {
+		return err
+	}
+	service := aasxapi.NewAASXFileServerAPIAPIService(backend, aasxapi.WithScopedAsyncPackageUploads(jobs))
+	controllers := []openapi.Router{
+		openapi.NewAASXAsyncFileServerAPIAPIController(service, "",
+			openapi.WithAASXAsyncFileServerUploadStager(writer.StageAASXPackage, cfg.General.UploadMaxSizeBytes),
+			openapi.WithAASXAsyncFileServerExecutionSlotAcquirer(jobs.Manager.TryAcquireExecutionSlotLease)),
+		openapi.NewAASXAsyncFileServerStatusAPIAPIController(service, ""),
+		openapi.NewAASXAsyncFileServerResultAPIAPIController(service, ""),
+	}
+	routes.Runtime.SetGuardedAdmission(http.MethodPost, "/packages-async", writer.HasRepositoryCreateGrant)
+	routes.Runtime.SetGuardedAdmission(http.MethodGet, "/packages-async/status/{handleId}", writer.HasAASXAsyncReadGrant)
+	routes.Runtime.SetGuardedAdmission(http.MethodGet, "/packages-async/result/{handleId}", writer.HasAASXAsyncReadGrant)
+	for _, controller := range controllers {
+		for _, handler := range controller.Routes() {
+			if err = mountProtectedAASXOperation(cfg, routes, handler.Method, handler.Pattern, handler); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func mountProtectedAASXOperation(cfg *common.Config, routes protectedservice.Routes, method, path string, handler openapi.Route) error {
+	return routes.MountConditional(cfg, method, path, commonmodel.Route{Method: handler.Method, Pattern: handler.Pattern, HandlerFunc: handler.HandlerFunc})
+}
+
+func mountProtectedDescription(routes protectedservice.Routes) (func(), error) {
+	asyncProfileEnabled := aasxAsyncExecutionCapacity(routes.Control.Stats().MaxOpenConnections) > 0
+	controller := openapi.NewDescriptionAPIAPIController(aasxapi.NewDescriptionAPIAPIService(asyncProfileEnabled), "")
+	description := controller.Routes()["GetSelfDescription"]
+	return nil, routes.MountDescription(description.Method, description.Pattern, description.HandlerFunc)
 }
 
 func aasxAsyncExecutionCapacity(maximumOpenConnections int) int {

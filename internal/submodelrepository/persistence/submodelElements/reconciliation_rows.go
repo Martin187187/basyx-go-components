@@ -31,7 +31,6 @@ import (
 	"encoding/json"
 	"reflect"
 	"strings"
-	"time"
 
 	"github.com/FriedJannik/aas-go-sdk/types"
 	"github.com/doug-martin/goqu/v9"
@@ -117,12 +116,6 @@ type ReconciliationElementRow struct {
 	LanguageValues          []ReconciliationLanguageValue `json:"languageValues"`
 	ValueID                 json.RawMessage               `json:"valueId"`
 	Changes                 ReconciliationElementChanges  `json:"changes"`
-}
-
-// BuildReconciliationElementRows flattens an AAS element tree and converts it
-// into database-ready rows without executing SQL.
-func BuildReconciliationElementRows(db *sql.DB, elements []types.ISubmodelElement) ([]ReconciliationElementRow, error) {
-	return BuildReconciliationElementRowsWithContext(db, elements, nil)
 }
 
 // BuildReconciliationElementRowsWithContext flattens elements that are placed
@@ -319,25 +312,9 @@ func reconciliationTypeData(node *flattenedInsertNode) (string, map[string]any, 
 		if key == "id" {
 			continue
 		}
-		result[key] = normalizedReconciliationRecordValue(key, value)
+		result[key] = reconciliationRecordValue(value)
 	}
 	return part.TableName, result, nil
-}
-
-func normalizedReconciliationRecordValue(column string, value any) any {
-	normalized := reconciliationRecordValue(value)
-	if !strings.HasSuffix(column, "_datetime") {
-		return normalized
-	}
-	text, ok := normalized.(string)
-	if !ok {
-		return normalized
-	}
-	parsed, err := common.ParseISO8601DateTime(text)
-	if err != nil {
-		return normalized
-	}
-	return parsed.UTC().Round(time.Microsecond).Format(time.RFC3339Nano)
 }
 
 func reconciliationRecordValue(value any) any {

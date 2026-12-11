@@ -38,8 +38,11 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/binarycontent"
 	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/abacpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/protectedservice"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/rebac"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/telemetry"
+	"github.com/eclipse-basyx/basyx-go-components/internal/discoveryservice"
 	"github.com/eclipse-basyx/basyx-go-components/internal/discoveryservice/api"
 	persistencepostgresql "github.com/eclipse-basyx/basyx-go-components/internal/discoveryservice/persistence"
 	openapi "github.com/eclipse-basyx/basyx-go-components/pkg/discoveryapi"
@@ -66,6 +69,19 @@ func runServer(ctx context.Context, configPath string) error {
 		return err
 	}
 
+	descCtrl := openapi.NewDescriptionAPIAPIController(openapi.NewDescriptionAPIAPIService())
+	if cfg.PolicyEnforcementEnabled {
+		return protectedservice.Run(ctx, cfg, "discoveryservice", "DISC", "DiscoveryService", func(routes protectedservice.Routes) (func(), error) {
+			routes.MountVerification(cfg, 0)
+			description := descCtrl.Routes()["GetDescription"]
+			if err := routes.MountDescription(description.Method, description.Pattern, description.HandlerFunc); err != nil {
+				return nil, err
+			}
+			return routes.WithWriter(cfg, "discoveryservice", func(writer *dbpolicy.Writer) error {
+				return discoveryservice.MountProtected(cfg, routes, writer)
+			})
+		})
+	}
 	// === Main Router ===
 	r := chi.NewRouter()
 
@@ -85,7 +101,7 @@ func runServer(ctx context.Context, configPath string) error {
 	// === Database ===
 	slog.InfoContext(ctx, "connecting to PostgreSQL")
 
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "discoveryservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg, "discoveryservice", common.CURRENT_DATABASE_VERSION)
 	if err != nil {
 		slog.ErrorContext(ctx, "database connection failed", "error.code", "DISCOVERY-DB-CONNECT", "error", err)
 		return err
@@ -105,10 +121,6 @@ func runServer(ctx context.Context, configPath string) error {
 
 	smSvc := api.NewAssetAdministrationShellBasicDiscoveryAPIAPIService(*smDatabase)
 	smCtrl := openapi.NewAssetAdministrationShellBasicDiscoveryAPIAPIController(smSvc)
-
-	// === Description Service (public) ===
-	descSvc := openapi.NewDescriptionAPIAPIService()
-	descCtrl := openapi.NewDescriptionAPIAPIController(descSvc)
 
 	base := common.NormalizeBasePath(cfg.Server.ContextPath)
 

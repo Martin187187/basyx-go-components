@@ -470,8 +470,7 @@ func reduceMatchCmp(me MatchExpression, resolve AttributeResolver, items []Value
 
 	out, leOut := buildMatchComparisonExpressions(op, left, right)
 
-	if isLiteral(left) && isLiteral(right) ||
-		(!valueContainsField(left) && !valueContainsField(right) && (valueContainsAttribute(left) || valueContainsAttribute(right))) {
+	if comparisonIsFieldFree(left, right) {
 		b, valid := evalComparisonOnly(leOut, resolve)
 		if !valid {
 			invalid, decision := invalidMatchExpression()
@@ -540,8 +539,7 @@ func reduceCmp(le LogicalExpression, resolve AttributeResolver, items []Value, o
 
 	out := comparisonExpression(op, left, right)
 
-	if isLiteral(left) && isLiteral(right) ||
-		(!valueContainsField(left) && !valueContainsField(right) && (valueContainsAttribute(left) || valueContainsAttribute(right))) {
+	if comparisonIsFieldFree(left, right) {
 		b, valid := evalComparisonOnly(out, resolve)
 		if !valid {
 			invalid, decision := invalidLogicalExpression()
@@ -734,7 +732,7 @@ func convertEnumLiteralForField(field Value, lit Value) (Value, bool, bool) {
 func enumKindForResolvedColumn(column string) enumColumnKind {
 	col := strings.ToLower(strings.TrimSpace(column))
 	switch {
-	case strings.Contains(col, "value_type"):
+	case col == "value_type" || strings.HasSuffix(col, ".value_type"):
 		return enumColumnDataTypeDefXSD
 	case strings.HasSuffix(col, ".asset_kind"):
 		return enumColumnAssetKind
@@ -820,6 +818,13 @@ func isStructuredValue(value any) bool {
 	}
 }
 
+// comparisonIsFieldFree reports whether both operands are decided without database values,
+// so the comparison is evaluated in Go. This includes casts that stay unfolded, such as the
+// $numCast of "INF" or "NaN", which have no number literal.
+func comparisonIsFieldFree(left, right Value) bool {
+	return !valueContainsField(left) && !valueContainsField(right)
+}
+
 func valueContainsField(v Value) bool {
 	if v.Field != nil {
 		return true
@@ -859,10 +864,6 @@ func valueChildren(v Value) []*Value {
 	}
 }
 
-func isLiteral(v Value) bool {
-	return v.IsValue() && !v.IsField() && v.Attribute == nil
-}
-
 func literalValueFromAny(x any) (Value, bool) {
 	switch t := x.(type) {
 	case nil:
@@ -871,11 +872,9 @@ func literalValueFromAny(x any) (Value, bool) {
 		b := t
 		return Value{Boolean: &b}, true
 	case float64:
-		f := t
-		return Value{NumVal: &f}, true
+		return numberLiteral(t), true
 	case float32:
-		f := float64(t)
-		return Value{NumVal: &f}, true
+		return numberLiteral(float64(t)), true
 	case int:
 		f := float64(t)
 		return Value{NumVal: &f}, true
@@ -920,12 +919,10 @@ func literalValueFromAnyWithHint(x any, hint ComparisonKind) (Value, bool) {
 			return Value{DateTimeVal: &pat}, true
 		}
 	case KindTime:
-		s := strings.TrimSpace(fmt.Sprint(x))
-		if s != "" {
-			if _, ok := toTimeOfDaySeconds(s); ok {
-				pat := TimeLiteralPattern(s)
-				return Value{TimeVal: &pat}, true
-			}
+		s := strings.Trim(fmt.Sprint(x), xsdWhitespace)
+		if _, ok := parseXSDTime(s); ok {
+			pat := TimeLiteralPattern(s)
+			return Value{TimeVal: &pat}, true
 		}
 	case KindHex:
 		if hv, ok := normalizeHexAny(x); ok {
@@ -934,22 +931,11 @@ func literalValueFromAnyWithHint(x any, hint ComparisonKind) (Value, bool) {
 		}
 	case KindNumber:
 		if f, ok := toFloat(x); ok {
-			return Value{NumVal: &f}, true
+			return numberLiteral(f), true
 		}
 	case KindBool:
-		switch v := x.(type) {
-		case bool:
-			b := v
+		if b, ok := boolOperandValue(x); ok {
 			return Value{Boolean: &b}, true
-		case string:
-			switch strings.ToLower(strings.TrimSpace(v)) {
-			case "true", "1", "yes", "y", "on":
-				b := true
-				return Value{Boolean: &b}, true
-			case "false", "0", "no", "n", "off":
-				b := false
-				return Value{Boolean: &b}, true
-			}
 		}
 	}
 	return literalValueFromAny(x)
@@ -979,8 +965,8 @@ func literalClaimValueWithHint(value any, hint ComparisonKind) (Value, bool) {
 		}
 	case KindTime:
 		if text, ok := value.(string); ok {
-			if _, valid := toTimeOfDaySeconds(text); valid {
-				pattern := TimeLiteralPattern(text)
+			if _, valid := parseXSDTime(text); valid {
+				pattern := TimeLiteralPattern(strings.Trim(text, xsdWhitespace))
 				return Value{TimeVal: &pattern}, true
 			}
 		}
@@ -1078,92 +1064,145 @@ func resolveDateTimeLiteral(v Value, resolve AttributeResolver) any {
 	case v.DateTimeVal != nil:
 		return time.Time(*v.DateTimeVal)
 	case v.TimeVal != nil:
-		tv := TimeLiteralPattern(*v.TimeVal)
-		return tv
+		return TimeLiteralPattern(*v.TimeVal)
+	}
+	if part, ok := resolveDatePart(v, resolve); ok {
+		return part
+	}
+	return nil
+}
+
+// isDatePart reports whether a value is a $year, $month, $dayOfMonth, or $dayOfWeek operator.
+func isDatePart(v Value) bool {
+	return v.Year != nil || v.Month != nil || v.DayOfMonth != nil || v.DayOfWeek != nil
+}
+
+// resolveDatePart evaluates $year, $month, $dayOfMonth, or $dayOfWeek in the value's own
+// timezone, as XSD defines them, matching the SQL generated for field operands.
+func resolveDatePart(v Value, resolve AttributeResolver) (float64, bool) {
+	operand, part, ok := datePartOperand(v)
+	if !ok {
+		return 0, false
+	}
+	t, ok := resolveDateTimeInstant(*operand, resolve)
+	if !ok {
+		return 0, false
+	}
+	return extractDatePart(t, part)
+}
+
+// datePartOperand returns the operand of a date-part operator and its PostgreSQL EXTRACT field.
+func datePartOperand(v Value) (*Value, string, bool) {
+	switch {
 	case v.Year != nil:
-		if t, ok := resolveDateTimeValue(*v.Year, resolve); ok {
-			return float64(t.Year())
-		}
-		return nil
+		return v.Year, "YEAR", true
 	case v.Month != nil:
-		if t, ok := resolveDateTimeValue(*v.Month, resolve); ok {
-			return float64(int(t.Month()))
-		}
-		return nil
+		return v.Month, "MONTH", true
 	case v.DayOfMonth != nil:
-		if t, ok := resolveDateTimeValue(*v.DayOfMonth, resolve); ok {
-			return float64(t.Day())
-		}
-		return nil
+		return v.DayOfMonth, "DAY", true
 	case v.DayOfWeek != nil:
-		if t, ok := resolveDateTimeValue(*v.DayOfWeek, resolve); ok {
-			return float64(int(t.Weekday()))
-		}
+		return v.DayOfWeek, "DOW", true
+	default:
+		return nil, "", false
+	}
+}
+
+// resolveCastValue casts an operand. The operand is resolved once, so nested casts take time
+// linear in their depth.
+func resolveCastValue(v Value, resolve AttributeResolver) any {
+	kind, operand, ok := castOperand(v)
+	if !ok {
 		return nil
+	}
+	raw := resolveValue(*operand, resolve)
+	if claim, isClaim := raw.(ClaimValue); isClaim {
+		return resolveClaimCast(claim, kind, resolve)
+	}
+	return castResolvedOperand(kind, *operand, raw)
+}
+
+// resolveClaimCast casts a claim operand with the strict claim typing.
+func resolveClaimCast(claim ClaimValue, kind ComparisonKind, resolve AttributeResolver) any {
+	value, valid := literalClaimValueWithHint(claim.Value, kind)
+	if !valid {
+		return nil
+	}
+	return resolveValue(value, resolve)
+}
+
+// castResolvedOperand casts an operand whose value raw is already resolved to the given kind.
+func castResolvedOperand(kind ComparisonKind, operand Value, raw any) any {
+	switch kind {
+	case KindString:
+		return resolveStrCast(operand, raw)
+	case KindNumber:
+		return resolveNumCast(raw)
+	case KindBool:
+		return valueOrNil(boolOperandValue(raw))
+	case KindTime:
+		return resolveTimeCastOperand(operand, raw)
+	case KindDateTime:
+		return valueOrNil(toDateTime(raw))
+	case KindHex:
+		hex, ok := normalizeHexAny(raw)
+		return valueOrNil(HexLiteralPattern(hex), ok)
 	default:
 		return nil
 	}
 }
 
-func resolveCastValue(v Value, resolve AttributeResolver) any {
-	if kind, operand, ok := castOperand(v); ok {
-		if claim, isClaim := resolveValue(*operand, resolve).(ClaimValue); isClaim {
-			literal, valid := literalClaimValueWithHint(claim.Value, kind)
-			if !valid {
-				return nil
-			}
-			return resolveValue(literal, resolve)
-		}
+// resolveStrCast casts an operand with the resolved value raw to xs:string. Time globals such as
+// LOCALNOW are xs:dateTime values and take their XPath canonical form.
+func resolveStrCast(operand Value, raw any) any {
+	if !isDateTimeAttributeOperand(operand) {
+		return valueOrNil(stringOperandValue(raw))
 	}
-	switch {
-	case v.StrCast != nil:
-		value, ok := stringOperandValue(resolveValue(*v.StrCast, resolve))
-		if !ok {
-			return nil
-		}
-		return value
-	case v.NumCast != nil:
-		x := resolveValue(*v.NumCast, resolve)
-		if f, ok := toFloat(x); ok {
-			return f
-		}
-		if s, ok := x.(string); ok {
-			if f, err := strconv.ParseFloat(s, 64); err == nil {
-				return f
-			}
-		}
-		return x
-	case v.BoolCast != nil:
-		value, ok := boolOperandValue(resolveValue(*v.BoolCast, resolve))
-		if !ok {
-			return nil
-		}
-		return value
-	case v.TimeCast != nil:
-		inner := resolveValue(*v.TimeCast, resolve)
-		if t, ok := toDateTime(inner); ok {
-			return TimeLiteralPattern(t.Format("15:04:05.999999999Z07:00"))
-		}
-		if s := fmt.Sprint(inner); s != "" {
-			if _, ok := toTimeOfDaySeconds(s); ok {
-				return TimeLiteralPattern(s)
-			}
-		}
-		return nil
-	case v.DateTimeCast != nil:
-		inner := resolveValue(*v.DateTimeCast, resolve)
-		if t, ok := toDateTime(inner); ok {
-			return t
-		}
-		return nil
-	case v.HexCast != nil:
-		if hv, ok := normalizeHexAny(resolveValue(*v.HexCast, resolve)); ok {
-			return HexLiteralPattern(hv)
-		}
-		return nil
-	default:
+	instant, ok := toDateTime(raw)
+	if !ok {
 		return nil
 	}
+	return valueOrNil(canonicalDateTimeString(instant))
+}
+
+// resolveNumCast casts a resolved operand to xs:double as fn:number does, or returns nil when the
+// cast fails. A Boolean is 1 or 0; a date-time, time, or hex value cannot be cast to a number.
+func resolveNumCast(raw any) any {
+	if boolean, ok := raw.(bool); ok {
+		return boolToNumber(boolean)
+	}
+	return valueOrNil(toFloat(raw))
+}
+
+// boolToNumber casts an xs:boolean to xs:double: true is 1 and false is 0.
+func boolToNumber(value bool) float64 {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+// valueOrNil returns value when ok is true and nil otherwise.
+func valueOrNil[T any](value T, ok bool) any {
+	if !ok {
+		return nil
+	}
+	return value
+}
+
+// resolveTimeCastOperand casts an operand to xs:time: a date-time keeps its clock time and
+// timezone, and a string must be in the xs:time lexical space.
+func resolveTimeCastOperand(v Value, raw any) any {
+	if isDateTimeOperand(v) {
+		if t, ok := toDateTime(raw); ok {
+			return TimeLiteralPattern(canonicalTimeString(timeOfDateTime(t)))
+		}
+		return nil
+	}
+	text := strings.Trim(fmt.Sprint(raw), xsdWhitespace)
+	if _, ok := parseXSDTime(text); ok {
+		return TimeLiteralPattern(text)
+	}
+	return nil
 }
 
 func castOperand(value Value) (ComparisonKind, *Value, bool) {
@@ -1281,22 +1320,18 @@ func claimStringArrayItems(value any) ([]any, bool) {
 	return items, true
 }
 
+// boolOperandValue casts a resolved operand to xs:boolean as XPath does.
 func boolOperandValue(value any) (bool, bool) {
-	if boolean, ok := value.(bool); ok {
-		return boolean, true
+	switch operand := value.(type) {
+	case bool:
+		return operand, true
+	case string:
+		return parseXSDBoolean(operand)
 	}
-	text, ok := value.(string)
-	if !ok {
-		return false, false
+	if number, ok := numberValue(value); ok {
+		return numberToBoolean(number), true
 	}
-	switch strings.ToLower(strings.TrimSpace(text)) {
-	case "true", "1", "yes", "y", "on":
-		return true, true
-	case "false", "0", "no", "n", "off":
-		return false, true
-	default:
-		return false, false
-	}
+	return false, false
 }
 
 func orderedCmp(left, right Value, resolve AttributeResolver, op string) (bool, bool) {
@@ -1319,7 +1354,7 @@ func orderedCmp(left, right Value, resolve AttributeResolver, op string) (bool, 
 		if !lok || !rok {
 			return false, false
 		}
-		return compareInts(lv, rv, op), true
+		return compareTimes(lv, rv, op), true
 	case KindDateTime:
 		lv, lok := resolveDateTimeValue(left, resolve)
 		rv, rok := resolveDateTimeValue(right, resolve)
@@ -1334,6 +1369,13 @@ func orderedCmp(left, right Value, resolve AttributeResolver, op string) (bool, 
 			return false, false
 		}
 		return compareHex(lv, rv, op), true
+	case KindString:
+		lv, lok := resolveStringValue(left, resolve)
+		rv, rok := resolveStringValue(right, resolve)
+		if !lok || !rok {
+			return false, false
+		}
+		return compareOrdering(strings.Compare(lv, rv), op), true
 	default:
 		return false, false
 	}
@@ -1365,7 +1407,7 @@ func eqCmp(left, right Value, resolve AttributeResolver, negate bool) (bool, boo
 		lv, lok := resolveTimeValue(left, resolve)
 		rv, rok := resolveTimeValue(right, resolve)
 		valid = lok && rok
-		equal = valid && lv == rv
+		equal = valid && lv.Equal(rv)
 	case KindHex:
 		lv, lok := resolveHexValue(left, resolve)
 		rv, rok := resolveHexValue(right, resolve)
@@ -1398,37 +1440,11 @@ func resolveNumberValue(v Value, resolve AttributeResolver) (float64, bool) {
 	switch {
 	case v.NumVal != nil:
 		return *v.NumVal, true
-	case v.Year != nil:
-		if t, ok := resolveDateTimeValue(*v.Year, resolve); ok {
-			return float64(t.Year()), true
-		}
-		return 0, false
-	case v.Month != nil:
-		if t, ok := resolveDateTimeValue(*v.Month, resolve); ok {
-			return float64(int(t.Month())), true
-		}
-		return 0, false
-	case v.DayOfMonth != nil:
-		if t, ok := resolveDateTimeValue(*v.DayOfMonth, resolve); ok {
-			return float64(t.Day()), true
-		}
-		return 0, false
-	case v.DayOfWeek != nil:
-		if t, ok := resolveDateTimeValue(*v.DayOfWeek, resolve); ok {
-			return float64(int(t.Weekday())), true
-		}
-		return 0, false
+	case isDatePart(v):
+		return resolveDatePart(v, resolve)
 	case v.NumCast != nil:
-		raw := resolveValue(*v.NumCast, resolve)
-		if f, ok := toFloat(raw); ok {
-			return f, true
-		}
-		if s, ok := raw.(string); ok {
-			if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
-				return f, true
-			}
-		}
-		return 0, false
+		number, ok := resolveCastValue(v, resolve).(float64)
+		return number, ok
 	default:
 		raw := resolveValue(v, resolve)
 		if f, ok := toFloat(raw); ok {
@@ -1439,6 +1455,12 @@ func resolveNumberValue(v Value, resolve AttributeResolver) (float64, bool) {
 }
 
 func resolveDateTimeValue(v Value, resolve AttributeResolver) (time.Time, bool) {
+	t, ok := resolveDateTimeInstant(v, resolve)
+	return truncateToMicroseconds(t), ok
+}
+
+// resolveDateTimeInstant resolves a date-time operand without truncating it to microseconds.
+func resolveDateTimeInstant(v Value, resolve AttributeResolver) (time.Time, bool) {
 	switch {
 	case v.DateTimeVal != nil:
 		return time.Time(*v.DateTimeVal), true
@@ -1449,19 +1471,17 @@ func resolveDateTimeValue(v Value, resolve AttributeResolver) (time.Time, bool) 
 	}
 }
 
-func resolveTimeValue(v Value, resolve AttributeResolver) (int, bool) {
-	switch {
-	case v.TimeVal != nil:
-		return toTimeOfDaySeconds(*v.TimeVal)
-	case v.TimeCast != nil:
-		raw := resolveValue(*v.TimeCast, resolve)
-		if dt, ok := toDateTime(raw); ok {
-			return dt.Hour()*3600 + dt.Minute()*60 + dt.Second(), true
-		}
-		return toTimeOfDaySeconds(raw)
+// resolveTimeValue returns an xs:time operand as an instant on the XPath reference date.
+func resolveTimeValue(v Value, resolve AttributeResolver) (time.Time, bool) {
+	var t time.Time
+	var ok bool
+	switch raw := resolveValue(v, resolve).(type) {
+	case TimeLiteralPattern:
+		t, ok = parseTimeLiteral(string(raw))
 	default:
-		return toTimeOfDaySeconds(resolveValue(v, resolve))
+		t, ok = parseXSDTime(fmt.Sprint(raw))
 	}
+	return truncateToMicroseconds(t), ok
 }
 
 func resolveHexValue(v Value, resolve AttributeResolver) (string, bool) {
@@ -1531,28 +1551,28 @@ func stringArrayOperand(value Value, resolve AttributeResolver) ([]string, bool,
 }
 
 func stringOperandValue(value any) (string, bool) {
+	switch temporal := value.(type) {
+	case time.Time:
+		return canonicalDateTimeString(temporal)
+	case DateTimeLiteralPattern:
+		return canonicalDateTimeString(time.Time(temporal))
+	case TimeLiteralPattern:
+		t, ok := parseTimeLiteral(string(temporal))
+		if !ok {
+			return "", false
+		}
+		return canonicalTimeString(t), true
+	}
 	if value == nil || isStructuredValue(value) {
 		return "", false
+	}
+	if number, ok := value.(float64); ok {
+		return canonicalDoubleString(number), true
 	}
 	return fmt.Sprint(value), true
 }
 
 func compareFloats(a, b float64, op string) bool {
-	switch op {
-	case "gt":
-		return a > b
-	case "ge":
-		return a >= b
-	case "lt":
-		return a < b
-	case "le":
-		return a <= b
-	default:
-		return false
-	}
-}
-
-func compareInts(a, b int, op string) bool {
 	switch op {
 	case "gt":
 		return a > b
@@ -1589,7 +1609,11 @@ func compareHex(a, b, op string) bool {
 		return false
 	}
 
-	cmp := ai.Cmp(bi)
+	return compareOrdering(ai.Cmp(bi), op)
+}
+
+// compareOrdering applies an ordering operator to the result of a three-way comparison.
+func compareOrdering(cmp int, op string) bool {
 	switch op {
 	case "gt":
 		return cmp > 0
@@ -1606,13 +1630,24 @@ func compareHex(a, b, op string) bool {
 
 var hexLiteralRegex = regexp.MustCompile(`(?i)^16#[0-9a-f]+$`)
 
+// hexWhitespace lists the characters trimmed around a value cast to hex, in Go and in SQL.
+const hexWhitespace = " \t\n\v\f\r"
+
+// normalizeHexString returns the canonical form of a hex value, a non-negative integer in base
+// 16: upper case without leading zeros, such as "16#A" for " 16#00a ".
 func normalizeHexString(raw string) (string, bool) {
-	s := strings.ToUpper(strings.TrimSpace(raw))
+	s := strings.ToUpper(strings.Trim(raw, hexWhitespace))
 	if s == "" || !hexLiteralRegex.MatchString(s) {
 		return "", false
 	}
-	return s, true
+	digits := strings.TrimLeft(strings.TrimPrefix(s, hexPrefix), "0")
+	if digits == "" {
+		digits = "0"
+	}
+	return hexPrefix + digits, true
 }
+
+const hexPrefix = "16#"
 
 func normalizeHexAny(v any) (string, bool) {
 	switch h := v.(type) {
@@ -1649,32 +1684,23 @@ func stringValueFromDate(v Value) string {
 		return time.Time(*v.DateTimeVal).Format(time.RFC3339)
 	case v.TimeVal != nil:
 		return string(*v.TimeVal)
-	case v.Year != nil:
-		if t, ok := resolveDateTimeValue(*v.Year, func(AttributeValue) any { return nil }); ok {
-			return t.Format("2006")
-		}
-		return ""
-	case v.Month != nil:
-		if t, ok := resolveDateTimeValue(*v.Month, func(AttributeValue) any { return nil }); ok {
-			return t.Format("01")
-		}
-		return ""
-	case v.DayOfMonth != nil:
-		if t, ok := resolveDateTimeValue(*v.DayOfMonth, func(AttributeValue) any { return nil }); ok {
-			return t.Format("02")
-		}
-		return ""
-	case v.DayOfWeek != nil:
-		if t, ok := resolveDateTimeValue(*v.DayOfWeek, func(AttributeValue) any { return nil }); ok {
-			return t.Weekday().String()
-		}
-		return ""
-	default:
-		return ""
 	}
+	if part, ok := resolveDatePart(v, func(AttributeValue) any { return nil }); ok {
+		return strconv.FormatFloat(part, 'f', -1, 64)
+	}
+	return ""
 }
 
+// toFloat returns a number, or text cast to xs:double.
 func toFloat(value interface{}) (float64, bool) {
+	if text, ok := value.(string); ok {
+		return parseXSDDouble(text)
+	}
+	return numberValue(value)
+}
+
+// numberValue returns a value of a Go number type as float64.
+func numberValue(value interface{}) (float64, bool) {
 	switch v := value.(type) {
 	case float64:
 		return v, true
@@ -1686,24 +1712,9 @@ func toFloat(value interface{}) (float64, bool) {
 		return float64(v), true
 	case int64:
 		return float64(v), true
-	case string:
-		f, err := strconv.ParseFloat(v, 64)
-		return f, err == nil
 	default:
 		return 0, false
 	}
-}
-
-func toTimeOfDaySeconds(value interface{}) (int, bool) {
-	s := strings.TrimSpace(fmt.Sprint(value))
-	if s == "" {
-		return 0, false
-	}
-	t, err := time.Parse("15:04:05.999999999Z07:00", s)
-	if err != nil {
-		return 0, false
-	}
-	return t.Hour()*3600 + t.Minute()*60 + t.Second(), true
 }
 
 func toDateTime(value interface{}) (time.Time, bool) {
@@ -1718,15 +1729,7 @@ func toDateTime(value interface{}) (time.Time, bool) {
 		}
 		return time.Time(*v), true
 	default:
-		s := strings.TrimSpace(fmt.Sprint(value))
-		if s == "" {
-			return time.Time{}, false
-		}
-		t, err := time.Parse(time.RFC3339, s)
-		if err != nil {
-			return time.Time{}, false
-		}
-		return t, true
+		return parseXSDDateTime(fmt.Sprint(value))
 	}
 }
 

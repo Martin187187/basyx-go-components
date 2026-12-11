@@ -1,17 +1,6 @@
-# PostgreSQL authorization inside the Submodel Repository
+# PostgreSQL protected-reader example
 
-This prototype runs **inside the existing submodelrepositoryservice**.
-There is no additional service or executable. Enable the read-only PostgreSQL
-authorization profile with `RLS_PV_ENABLED=true`.
-
-The profile reads existing Submodel, SubmodelElement and Property storage through
-RLS and protected views. It demonstrates ABAC, a ReBAC viewer grant, nested item
-hiding, value masking, hierarchy navigation, filtering and counting.
-
-The executable chooses this profile before opening the legacy writer pools,
-initializing jobs/event feeds, or installing legacy ABAC/ReBAC routes. Unsupported
-APIs have no fallback to the legacy implementation. With the flag absent/false,
-the existing Submodel Repository behavior is retained. Registries are unchanged.
+The standalone example demonstrates a fixed ABAC policy, viewer grants, nested visibility, masking and counting on existing Submodel storage. The service feature flag and migration are documented in the [enforcement plan](../../docu/security/POLICY_ENFORCEMENT_REFACTOR_PLAN.md).
 
 ## Run the example
 
@@ -29,7 +18,7 @@ $env:PODMAN_COMPOSE_PROVIDER = (Resolve-Path .cache/rls-pv-tools/Scripts/podman-
 
 From the repository root, start a fresh example database and the optional
 Keycloak demo. The configuration container applies the production migration
-chain through v1.2.4; seed inserts real Submodel rows and security metadata:
+chain through v1.2.6; seed inserts real Submodel rows and security metadata:
 
 ```powershell
 podman compose -f examples/BaSyxRLSPVExample/compose.yaml --profile demo up -d --build
@@ -40,22 +29,21 @@ podman compose -f examples/BaSyxRLSPVExample/compose.yaml --profile demo logs se
 Wait for seed to exit successfully and for Keycloak's realm import to finish.
 The fixture intentionally fails if its demo roles or resources already exist.
 
-Start the **normal Submodel Repository executable** in the first terminal:
+Start the **example executable** in the first terminal:
 
 ```powershell
-$env:RLS_PV_ENABLED = 'true'
 $env:RLS_PV_READER_DSN = 'postgres://rls_demo_reader:reader-demo-only@127.0.0.1:15432/basyxTestDB?sslmode=disable'
 $env:RLS_PV_BROKER_DSN = 'postgres://rls_demo_broker:broker-demo-only@127.0.0.1:15432/basyxTestDB?sslmode=disable'
 $env:RLS_PV_ISSUER = 'http://localhost:18080/realms/rls-pv'
 $env:RLS_PV_AUDIENCE = 'rls-pv'
 $env:SERVER_HOST = '127.0.0.1'
 $env:SERVER_PORT = '5080'
-go run ./cmd/submodelrepositoryservice
+go run ./examples/BaSyxRLSPVExample/cmd
 ```
 
 Normal server host/port, context path, HTTP timeouts, CORS, health and lifecycle
 settings apply. Issuer and audience are mandatory; anonymous access is disabled.
-An invalid RLS_PV_ENABLED value fails startup. Only the two restricted DSNs are
+The two restricted DSNs are
 used for data access in this profile; the legacy POSTGRES_* pool is not opened.
 Legacy ABAC/ReBAC configuration does not contribute grants or masks in this mode.
 
@@ -190,8 +178,8 @@ both return 404.
 
 ```mermaid
 flowchart TD
-  U["Caller + OIDC token"] --> S["Existing submodelrepositoryservice"]
-  S --> M["RLS_PV_ENABLED read-only profile"]
+  U["Caller + OIDC token"] --> S["Example executable"]
+  S --> M["Protected reader"]
   M --> R["Restricted reader transaction"]
   R --> B["Broker binds verified issuer/subject to backend PID + xid8"]
   B --> C["Private request context, expires after 15 seconds"]
@@ -276,17 +264,16 @@ PostgreSQL references:
 
 | Code | Purpose |
 |---|---|
-| cmd/submodelrepositoryservice/main.go | Dispatches to the opt-in profile |
-| cmd/submodelrepositoryservice/database_authorization.go | Opens restricted pools and mounts the profile in the existing server |
+| examples/BaSyxRLSPVExample/cmd/main.go | Opens restricted pools and mounts the demonstration router |
 | internal/submodelrepository/rlspv/store.go | Transaction-bound identity and role validation |
 | internal/submodelrepository/rlspv/queries.go | Protected SQL reads, counts and tree assembly |
 | internal/submodelrepository/rlspv/http.go | Submodel/SME URL handling |
-| database/patches/1_2_4.sql | Roles, metadata, grants, binding, RLS and views |
+| examples/BaSyxRLSPVExample/fixture.sql | Demo roles, metadata, grants, binding, RLS and views |
 | internal/submodelrepository/rlspv/integration_tests | PostgreSQL/OIDC tests and an actual Submodel Repository process test |
 
 There is one new patch, registered in the configuration service; current schema
-version is v1.2.4. base.sql and existing patches are unchanged.
-Applying it requires CREATEROLE plus normal migration privileges.
+version is v1.2.6. The release patches and `database/base.sql` are unchanged.
+Installing the demo fixture requires CREATEROLE.
 
 Baseline for removal estimates: `89f57f395740fcd0911259f75892c252904a0ab5`.
 
@@ -331,14 +318,14 @@ Security behavior tests should migrate to the database boundary.
 go clean -testcache
 go test -v ./internal/submodelrepository/rlspv/integration_tests
 go test -v ./internal/submodelrepository/integration_tests
-go test ./cmd/submodelrepositoryservice ./internal/common ./internal/basyxconfigurationservice/...
-go vet ./internal/submodelrepository/rlspv/... ./cmd/submodelrepositoryservice
-go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0 run ./internal/submodelrepository/rlspv/... ./cmd/submodelrepositoryservice
+go test ./examples/BaSyxRLSPVExample/cmd ./internal/common ./internal/basyxconfigurationservice/...
+go vet ./internal/submodelrepository/rlspv/... ./examples/BaSyxRLSPVExample/cmd
+go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0 run ./internal/submodelrepository/rlspv/... ./examples/BaSyxRLSPVExample/cmd
 ```
 
 The RLS suite creates an isolated PostgreSQL 18 database, runs the production
 migration chain and fixture, and exercises signed tokens from an OIDC test issuer.
-It also builds and starts **cmd/submodelrepositoryservice**, checks context-path
+It also builds and starts **examples/BaSyxRLSPVExample/cmd**, checks context-path
 routing, Submodel/SME reads and hiding, and deliberately supplies an unusable
 legacy PostgreSQL connection to prove there is no privileged fallback.
 

@@ -41,8 +41,11 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/abacpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/protectedservice"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/rebac"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/telemetry"
+	"github.com/eclipse-basyx/basyx-go-components/internal/smregistry"
 	smregistryapi "github.com/eclipse-basyx/basyx-go-components/internal/smregistry/api"
 	smregistrypostgresql "github.com/eclipse-basyx/basyx-go-components/internal/smregistry/persistence"
 	smregistryopenapi "github.com/eclipse-basyx/basyx-go-components/pkg/smregistry"
@@ -75,10 +78,26 @@ func runServer(ctx context.Context, configPath string) error {
 		Immutability:         cfg.History.Immutability,
 		AuditIdentityMode:    cfg.History.AuditIdentityMode,
 	})
+	commonmodel.SetSupportsSingularSupplementalSemanticId(cfg.General.SupportsSingularSupplementalSemanticId)
+	descCtrl := smregistryopenapi.NewDescriptionAPIAPIController(smregistryapi.NewDescriptionAPIAPIService())
+	if cfg.PolicyEnforcementEnabled {
+		return protectedservice.Run(ctx, cfg, "submodelregistryservice", "SMREG", "SubmodelRegistryService", func(routes protectedservice.Routes) (func(), error) {
+			routes.MountVerification(cfg, 0)
+			description := descCtrl.Routes()["GetSelfDescription"]
+			if err := routes.MountDescription(description.Method, description.Pattern, description.HandlerFunc); err != nil {
+				return nil, err
+			}
+			return routes.WithWriter(cfg, "submodelregistryservice", func(writer *dbpolicy.Writer) error {
+				if err := smregistry.MountProtectedDescriptor(cfg, routes, writer); err != nil {
+					return err
+				}
+				return smregistry.MountProtectedBulk(ctx, cfg, routes, writer)
+			})
+		})
+	}
 	if err = history.ConfigureEvidence(ctx, cfg.History.Evidence); err != nil {
 		return err
 	}
-	commonmodel.SetSupportsSingularSupplementalSemanticId(cfg.General.SupportsSingularSupplementalSemanticId)
 
 	r := chi.NewRouter()
 
@@ -95,7 +114,7 @@ func runServer(ctx context.Context, configPath string) error {
 
 	slog.InfoContext(ctx, "connecting to PostgreSQL")
 
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "submodelregistryservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg, "submodelregistryservice", common.CURRENT_DATABASE_VERSION)
 	if err != nil {
 		slog.ErrorContext(ctx, "database connection failed", "error.code", "SMREGISTRY-DB-CONNECT", "error", err)
 		return err
@@ -125,9 +144,6 @@ func runServer(ctx context.Context, configPath string) error {
 	}
 	bulkSvc := smregistryapi.NewBulkService(smSvc, bulkManager)
 	bulkHandler := smregistryapi.NewBulkHTTPHandler(bulkSvc)
-
-	descSvc := smregistryapi.NewDescriptionAPIAPIService()
-	descCtrl := smregistryopenapi.NewDescriptionAPIAPIController(descSvc)
 
 	base := common.NormalizeBasePath(cfg.Server.ContextPath)
 	// luk

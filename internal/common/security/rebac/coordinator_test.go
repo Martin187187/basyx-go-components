@@ -27,6 +27,7 @@
 package rebac
 
 import (
+	"context"
 	"net/http"
 	"testing"
 
@@ -118,6 +119,47 @@ func TestResolveKeepsABACForUnknownUngrantedOrAnonymousCallers(t *testing.T) {
 	starting.ready.Store(false)
 	_, err = starting.Resolve(t.Context(), submodelRequest("alice"))
 	require.ErrorIs(t, err, ErrNotReady)
+}
+
+func TestMissingWriteTargetsRequireLiveRepositoryAuthority(t *testing.T) {
+	for _, route := range []struct {
+		method, pattern, param, table string
+		kind                          auth.SemanticResourceKind
+		right                         grammar.RightsEnum
+	}{
+		{http.MethodDelete, "/shells/{aasIdentifier}", paramAAS, "aas", auth.SemanticResourceAAS, grammar.RightsEnumDELETE},
+		{http.MethodPatch, "/submodels/{submodelIdentifier}/$value", paramSubmodel, "submodel", auth.SemanticResourceSM, grammar.RightsEnumUPDATE},
+	} {
+		t.Run(route.method, func(t *testing.T) {
+			coordinator, mock := testCoordinator(t)
+			req := request(route.method, route.pattern, map[string]string{route.param: common.EncodeString("urn:missing")}, "alice", route.right)
+			expectLookup(mock, route.table, "")
+			expectDecision(mock, false)
+			grants, err := coordinator.Resolve(t.Context(), req)
+			require.NoError(t, err)
+			require.True(t, grants.IsEmpty())
+
+			expectLookup(mock, route.table, "")
+			expectDecision(mock, true)
+			grants, err = coordinator.Resolve(t.Context(), req)
+			require.NoError(t, err)
+			require.False(t, grants.IsEmpty())
+			ctx := auth.WithReBACGrants(t.Context(), grants)
+			missing := common.NewErrNotFound("TEST-NOTFOUND missing")
+			denied := common.NewErrDenied("TEST-DENIED denied")
+			mock.ExpectBegin()
+			tx, err := coordinator.db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			expectDecision(mock, true)
+			require.ErrorIs(t, auth.MissingWriteTargetError(ctx, tx, route.kind, route.right, missing, denied), missing)
+			require.ErrorIs(t, auth.MissingWriteTargetError(ctx, tx, route.kind, grammar.RightsEnumREAD, missing, denied), denied)
+			expectDecision(mock, false)
+			require.ErrorIs(t, auth.MissingWriteTargetError(ctx, tx, route.kind, route.right, missing, denied), denied)
+			mock.ExpectRollback()
+			require.NoError(t, tx.Rollback())
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestListsAreGrantedAsQueriesOnlyWhenSomethingIsReadable(t *testing.T) {
@@ -212,4 +254,38 @@ func TestSubmodelWritesFollowReferencingShellsByIdentifier(t *testing.T) {
 	require.NotContains(t, sql, `"submodel"`)
 	require.True(t, writes([]grammar.RightsEnum{grammar.RightsEnumDELETE}))
 	require.False(t, writes([]grammar.RightsEnum{grammar.RightsEnumREAD, grammar.RightsEnumEXECUTE}))
+}
+
+func TestIdentifierPageDelegationRequiresRegisteredReadyHandler(t *testing.T) {
+	runtime := Runtime{Coordinator: NewCoordinator(nil, common.ReBACConfig{Enabled: true}, nil)}
+	shell := auth.ReBACRoute{Method: http.MethodPost, Pattern: "/query/shells"}
+	sm := auth.ReBACRoute{Method: http.MethodPost, Pattern: "/query/submodels"}
+	runtime.RegisterIdentifierPage(shell.Pattern)
+	runtime.SetPointReadAdmission(func(context.Context, string, string) (bool, error) { return false, nil }, true)
+	runtime.RegisterIdentifierPage(sm.Pattern)
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(sm))
+	runtime.Coordinator.MarkReady()
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(sm))
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(shell))
+	runtime.RegisterIdentifierPage(shell.Pattern)
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(shell))
+	shell.Method = http.MethodGet
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(shell))
+	desc := auth.ReBACRoute{Method: http.MethodPost, Pattern: "/query/submodel-descriptors"}
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(desc))
+	runtime.RegisterIdentifierPage(desc.Pattern)
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(desc))
+	shellDesc := auth.ReBACRoute{Method: http.MethodPost, Pattern: auth.ShellDescriptorQueryPattern}
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(shellDesc))
+	runtime.RegisterIdentifierPage(shellDesc.Pattern)
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(shellDesc))
+	unsupported := auth.ReBACRoute{Method: http.MethodPost, Pattern: "/query/discovery"}
+	runtime.RegisterIdentifierPage(unsupported.Pattern)
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(unsupported))
+	list := auth.ReBACRoute{Method: http.MethodGet, Pattern: "/shells/$reference"}
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(list))
+	runtime.RegisterIdentifierPage(list.Pattern)
+	require.True(t, runtime.Coordinator.GuardedIdentifierPage(list))
+	list.Method = http.MethodPost
+	require.False(t, runtime.Coordinator.GuardedIdentifierPage(list))
 }

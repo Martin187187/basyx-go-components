@@ -121,17 +121,7 @@ func ConfigureEvidence(ctx context.Context, cfg common.HistoryEvidenceConfig) er
 	if writeTimeout < time.Second {
 		return fmt.Errorf("HISTORY-EVIDENCE-CONFIG-TIMEOUT history.evidence.writeTimeoutSeconds must be at least 1")
 	}
-	store, err := NewS3EvidenceStore(ctx, S3EvidenceStoreConfig{
-		Bucket:          cfg.Bucket,
-		Prefix:          cfg.Prefix,
-		Region:          cfg.Region,
-		Endpoint:        cfg.Endpoint,
-		AccessKeyID:     cfg.AccessKeyID,
-		SecretAccessKey: cfg.SecretAccessKey,
-		UsePathStyle:    cfg.UsePathStyle,
-		RetentionMode:   cfg.RetentionMode,
-		RetentionDays:   cfg.RetentionDays,
-	})
+	store, err := NewConfiguredEvidenceStore(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("HISTORY-EVIDENCE-CONFIG-STORE %w", err)
 	}
@@ -270,4 +260,19 @@ func normalizeEvidenceProvider(provider string) string {
 		return EvidenceProviderNone
 	}
 	return normalized
+}
+
+// NewConfiguredEvidenceStore builds the S3 provider for recording or independently credentialed read-only verification.
+func NewConfiguredEvidenceStore(ctx context.Context, cfg common.HistoryEvidenceConfig) (*S3EvidenceStore, error) {
+	return NewS3EvidenceStore(ctx, S3EvidenceStoreConfig{
+		Bucket:          cfg.Bucket,
+		Prefix:          cfg.Prefix,
+		Region:          cfg.Region,
+		Endpoint:        cfg.Endpoint,
+		AccessKeyID:     cfg.AccessKeyID,
+		SecretAccessKey: cfg.SecretAccessKey,
+		UsePathStyle:    cfg.UsePathStyle,
+		RetentionMode:   cfg.RetentionMode,
+		RetentionDays:   cfg.RetentionDays,
+	})
 }

@@ -98,6 +98,8 @@ func uploadErrorStatus(err error) int {
 	switch {
 	case common.IsErrPayloadTooLarge(err):
 		return http.StatusRequestEntityTooLarge
+	case common.IsErrDenied(err):
+		return http.StatusForbidden
 	case common.IsErrServiceUnavailable(err):
 		return http.StatusServiceUnavailable
 	case common.IsInternalServerError(err):

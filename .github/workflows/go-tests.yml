@@ -9,8 +9,11 @@ on:
       - '.github/workflows/go-tests.yml'
       - '**.sql'
       - 'internal/**/*.json'
+      - 'internal/aasenvironment/integration_tests/docker_compose/docker_compose.yml'
+      - 'internal/submodelrepository/integration_tests/docker_compose/docker_compose.yml'
       - 'cmd/aasxfileserverservice/openapi.yaml'
       - 'examples/BaSyxMCPExample/secured/keycloak/**'
+      - 'examples/CatenaXample/**'
   push:
     branches: [main]
     paths:
@@ -20,8 +23,15 @@ on:
       - '.github/workflows/go-tests.yml'
       - '**.sql'
       - 'internal/**/*.json'
+      - 'internal/aasenvironment/integration_tests/docker_compose/docker_compose.yml'
+      - 'internal/submodelrepository/integration_tests/docker_compose/docker_compose.yml'
       - 'cmd/aasxfileserverservice/openapi.yaml'
       - 'examples/BaSyxMCPExample/secured/keycloak/**'
+      - 'examples/CatenaXample/**'
+
+concurrency:
+  group: go-application-tests-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -35,7 +45,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -56,7 +66,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -64,10 +74,34 @@ jobs:
       - name: Get dependencies
         run: go mod download
 
+      - &restore-docker-go-cache
+        name: Restore Docker Go compiler cache
+        id: docker-go-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/basyx-docker-go-build
+          key: docker-go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('go.mod', 'go.sum') }}-${{ github.sha }}
+          restore-keys: docker-go-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-
+
+      - &docker-go-cache-mount
+        name: Load Docker Go compiler cache mount
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        continue-on-error: true
+        with:
+          cache-map: '{"${{ runner.temp }}/basyx-docker-go-build": "/root/.cache/go-build"}'
+          scratch-dir: ${{ runner.temp }}/basyx-docker-go-cache-scratch
+          utility-image: docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          skip-extraction: ${{ steps.docker-go-cache.outputs.cache-hit == 'true' }}
+
       - name: Run submodel repository integration tests
         run: |
           cd internal/submodelrepository/integration_tests
-          go test -v .
+          go test -count=1 -v .
+
+      - name: Run submodel element access integration tests
+        run: |
+          cd internal/submodelrepository/integration_tests/element_access_filtering
+          go test -count=1 -v .
 
   submodel-repository-query-tests:
     name: Submodel Repository Query Tests
@@ -77,7 +111,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -88,7 +122,7 @@ jobs:
       - name: Run submodel repository query tests
         run: |
           cd internal/submodelrepository/query_integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   submodel-repository-unit-tests:
     name: Submodel Repository Unit Tests
@@ -98,7 +132,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -118,7 +152,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -128,7 +162,28 @@ jobs:
 
       - name: Run basyx configuration service unit tests
         run: |
-          go test -v ./internal/basyxconfigurationservice/...
+          go test -v ./internal/basyxconfigurationservice ./internal/basyxconfigurationservice/sequences
+
+  basyx-configuration-service-integration-tests:
+    name: BaSyx Configuration Service Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Get dependencies
+        run: go mod download
+
+      - name: Run basyx configuration service integration tests
+        run: |
+          cd internal/basyxconfigurationservice/integration_tests
+          go test -v
 
   discovery-service-integration-tests:
     name: Discovery Service Integration Tests
@@ -138,7 +193,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -159,7 +214,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -178,7 +233,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -197,7 +252,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -218,7 +273,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -239,7 +294,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -260,13 +315,17 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Get dependencies
         run: go mod download
+
+      - *restore-docker-go-cache
+
+      - *docker-go-cache-mount
 
       - name: Run aas registry security operator tests
         run: |
@@ -281,7 +340,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -302,7 +361,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -323,7 +382,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -344,7 +403,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -365,7 +424,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -386,7 +445,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -407,7 +466,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -426,7 +485,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -445,7 +504,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -453,10 +512,14 @@ jobs:
       - name: Get dependencies
         run: go mod download
 
+      - *restore-docker-go-cache
+
+      - *docker-go-cache-mount
+
       - name: Run aas environment integration tests
         run: |
           cd internal/aasenvironment/integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   mcp-unit-tests:
     name: MCP Unit Tests
@@ -466,7 +529,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -485,7 +548,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -496,7 +559,7 @@ jobs:
       - name: Run MCP integration tests
         run: |
           cd internal/mcp/integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   aas-environment-marker-access-integration-tests:
     name: CatenaX Example Integration Tests
@@ -506,7 +569,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -517,7 +580,7 @@ jobs:
       - name: Run aas environment marker access integration tests
         run: |
           cd internal/aasenvironment/marker_access_integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   aas-environment-preconfiguration-integration-tests:
     name: AAS Environment Preconfiguration Integration Tests
@@ -527,7 +590,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -538,7 +601,7 @@ jobs:
       - name: Run aas environment preconfiguration integration tests
         run: |
           cd internal/aasenvironment/preconfiguration_integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   aas-environment-migration-integration-tests:
     name: AAS Environment Migration Integration Tests
@@ -548,7 +611,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -559,7 +622,7 @@ jobs:
       - name: Run aas environment migration integration tests
         run: |
           cd internal/aasenvironment/migration_integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   aas-environment-security-tests:
     name: AAS Environment Security Tests
@@ -569,7 +632,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -580,7 +643,7 @@ jobs:
       - name: Run aas environment security and ABAC policy management tests
         run: |
           cd internal/aasenvironment/security_tests
-          go test -v .
+          go test -count=1 -v .
 
   digital-twin-registry-tractusx-integration-tests:
     name: Digital Twin Registry Tractus-X Integration Tests
@@ -590,7 +653,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -611,7 +674,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -622,7 +685,7 @@ jobs:
       - name: Run concept description repository integration tests
         run: |
           cd internal/conceptdescriptionrepository/integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   concept-description-repository-unit-tests:
     name: Concept Description Repository Unit Tests
@@ -632,7 +695,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -651,7 +714,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -662,7 +725,7 @@ jobs:
       - name: Run concept description repository security tests
         run: |
           cd internal/conceptdescriptionrepository/security_tests
-          go test -v .
+          go test -count=1 -v .
 
   submodel-registry-integration-tests:
     name: Submodel Registry Integration Tests
@@ -672,7 +735,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -693,7 +756,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -711,7 +774,7 @@ jobs:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -731,7 +794,7 @@ jobs:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -752,7 +815,7 @@ jobs:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -778,7 +841,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -798,7 +861,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -809,7 +872,7 @@ jobs:
       - name: Run aas repository integration tests
         run: |
           cd internal/aasrepository/integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   aas-repository-security-tests:
     name: Asset Administration Shell Repository Security Tests
@@ -819,7 +882,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -830,7 +893,7 @@ jobs:
       - name: Run aas repository security tests
         run: |
           cd internal/aasrepository/security_tests
-          go test -v .
+          go test -count=1 -v .
 
   rebac-security-tests:
     name: ReBAC Security Tests
@@ -840,7 +903,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -848,10 +911,14 @@ jobs:
       - name: Get dependencies
         run: go mod download
 
+      - *restore-docker-go-cache
+
+      - *docker-go-cache-mount
+
       - name: Run ReBAC security tests
         run: |
           cd internal/common/security/rebac/integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   aasx-file-server-integration-tests:
     name: AASX File Server Integration Tests
@@ -861,7 +928,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -872,7 +939,7 @@ jobs:
       - name: Run aasx file server integration tests
         run: |
           cd internal/aasxfileserver/integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   aasx-file-server-unit-tests:
     name: AASX File Server Unit Tests
@@ -882,7 +949,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -892,7 +959,7 @@ jobs:
 
       - name: Run aasx file server unit tests
         run: |
-          go test -v ./internal/aasxfileserver/... ./cmd/aasxfileserverservice ./pkg/aasxfileserverapi/go
+          go test -count=1 -v ./internal/aasxfileserver/... ./cmd/aasxfileserverservice ./pkg/aasxfileserverapi/go
 
   dpp-api-integration-tests:
     name: DPP API Integration Tests
@@ -902,7 +969,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -910,13 +977,17 @@ jobs:
       - name: Get dependencies
         run: go mod download
 
+      - *restore-docker-go-cache
+
+      - *docker-go-cache-mount
+
       - name: Build BaSyx configuration image for DPP compose tests
-        run: docker build --no-cache -t eclipsebasyx/basyxconfigurationservice-go:SNAPSHOT -f ./cmd/basyxconfigurationservice/Dockerfile .
+        run: docker build -t eclipsebasyx/basyxconfigurationservice-go:SNAPSHOT -f ./cmd/basyxconfigurationservice/Dockerfile .
 
       - name: Run dpp api integration tests
         run: |
           cd internal/dppapiservice/integration_tests
-          go test -v .
+          go test -count=1 -v .
 
   generated-api-and-tool-unit-tests:
     name: Generated API and Tool Unit Tests
@@ -926,7 +997,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true

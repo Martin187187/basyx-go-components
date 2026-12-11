@@ -80,6 +80,8 @@ func (s *SubmodelRegistryAPIAPIService) GetAllSubmodelDescriptors(ctx context.Co
 	if err != nil {
 		slog.ErrorContext(ctx, "submodel descriptor listing failed", "error.code", "API-GETALLSUBMODELDESCRIPTORS-EXECUTE", "error", err, "component", componentName, "limit", limit, "internal_cursor", internalCursor)
 		switch {
+		case s.smRegistryBackend.UsesProtectedReader() && common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "GetAllSubmodelDescriptors", "Unavailable"), nil
 		case common.IsErrBadRequest(err):
 			return common.NewErrorResponse(
 				err, http.StatusBadRequest, componentName, "GetAllSubmodelDescriptors", "BadRequest",
@@ -130,6 +132,10 @@ func (s *SubmodelRegistryAPIAPIService) QuerySubmodelDescriptors(
 		return common.NewErrorResponse(paginationErr, http.StatusBadRequest, componentName, "QuerySubmodelDescriptors", detail), nil
 	}
 
+	if s.smRegistryBackend.UsesProtectedReader() {
+		ids, next, err := s.smRegistryBackend.GetProtectedIdentifierPage(ctx, limit, internalCursor, query)
+		return common.ProtectedIdentifierQueryResponse(componentName, "QuerySubmodelDescriptors", ids, next, err)
+	}
 	queryCtx, queryContextErr := auth.WithAuthorizedQuery(ctx, auth.SemanticResourceSMDesc, query)
 	if queryContextErr != nil {
 		return common.NewErrorResponse(
@@ -168,7 +174,7 @@ func (s *SubmodelRegistryAPIAPIService) QuerySubmodelDescriptors(
 
 // PostSubmodelDescriptor - Creates a new Submodel Descriptor, i.e. registers a submodel
 func (s *SubmodelRegistryAPIAPIService) PostSubmodelDescriptor(ctx context.Context, submodelDescriptor model.SubmodelDescriptor) (model.ImplResponse, error) {
-	if strings.TrimSpace(submodelDescriptor.Id) != "" {
+	if !s.smRegistryBackend.UsesProtectedWriter() && strings.TrimSpace(submodelDescriptor.Id) != "" {
 		precheckErr := createprecheck.EnsureVisibleCreate(
 			ctx,
 			func(checkCtx context.Context) (bool, error) {
@@ -192,6 +198,9 @@ func (s *SubmodelRegistryAPIAPIService) PostSubmodelDescriptor(ctx context.Conte
 
 	result, err := s.smRegistryBackend.InsertSubmodelDescriptor(ctx, submodelDescriptor)
 	if err != nil {
+		if s.smRegistryBackend.UsesProtectedWriter() && common.IsErrConflict(err) {
+			return common.NewErrorResponse(err, http.StatusConflict, componentName, "PostSubmodelDescriptor", "Conflict-Exists"), nil
+		}
 		switch {
 		case common.IsErrBadRequest(err):
 			slog.ErrorContext(ctx, "submodel descriptor validation failed", "error.code", "API-POSTSUBMODELDESCRIPTOR-VALIDATE", "error", err, "component", componentName)
@@ -237,6 +246,8 @@ func (s *SubmodelRegistryAPIAPIService) GetSubmodelDescriptorById(ctx context.Co
 	result, err := s.smRegistryBackend.GetSubmodelDescriptorByID(ctx, decoded)
 	if err != nil {
 		switch {
+		case common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "GetSubmodelDescriptorById", "Unavailable"), nil
 		case common.IsErrBadRequest(err):
 			slog.ErrorContext(ctx, "submodel descriptor lookup validation failed", "error.code", "API-GETSUBMODELDESCRIPTORBYID-VALIDATE", "error", err, "component", componentName, "decoded", decoded)
 			return common.NewErrorResponse(
@@ -279,7 +290,13 @@ func (s *SubmodelRegistryAPIAPIService) PutSubmodelDescriptorById(ctx context.Co
 		), nil
 	}
 	submodelDescriptor.Id = decoded
+	if s.smRegistryBackend.UsesProtectedWriter() {
+		return s.putProtectedSubmodelDescriptor(ctx, submodelDescriptor)
+	}
+	return s.putLegacySubmodelDescriptor(ctx, decoded, submodelDescriptor)
+}
 
+func (s *SubmodelRegistryAPIAPIService) putLegacySubmodelDescriptor(ctx context.Context, decoded string, submodelDescriptor model.SubmodelDescriptor) (model.ImplResponse, error) {
 	shouldEnforceFormula, enforceErr := auth.ShouldEnforceFormula(ctx)
 	if enforceErr != nil {
 		slog.ErrorContext(ctx, "authorization enforcement check failed", "error.code", "API-PUTSUBMODELDESCRIPTORBYID-CHECKENFORCEMENT", "error", enforceErr, "component", componentName)
@@ -334,7 +351,7 @@ func (s *SubmodelRegistryAPIAPIService) PutSubmodelDescriptorById(ctx context.Co
 		}
 	}
 
-	_, err = s.smRegistryBackend.ReplaceSubmodelDescriptor(ctx, submodelDescriptor)
+	_, err := s.smRegistryBackend.ReplaceSubmodelDescriptor(ctx, submodelDescriptor)
 	if err != nil {
 		switch {
 		case common.IsErrBadRequest(err):
@@ -392,6 +409,10 @@ func (s *SubmodelRegistryAPIAPIService) DeleteSubmodelDescriptorById(ctx context
 			slog.ErrorContext(ctx, "submodel descriptor deletion validation failed", "error.code", "API-DELETESUBMODELDESCRIPTORBYID-VALIDATE", "error", err, "component", componentName, "decoded", decoded)
 			return common.NewErrorResponse(
 				err, http.StatusBadRequest, componentName, "DeleteSubmodelDescriptorById", "BadRequest",
+			), nil
+		case s.smRegistryBackend.UsesProtectedWriter() && common.IsErrServiceUnavailable(err):
+			return common.NewErrorResponse(
+				err, http.StatusServiceUnavailable, componentName, "DeleteSubmodelDescriptorById", "Unavailable",
 			), nil
 		default:
 			slog.ErrorContext(ctx, "submodel descriptor deletion failed", "error.code", "API-DELETESUBMODELDESCRIPTORBYID-EXECUTE", "error", err, "component", componentName, "decoded", decoded)

@@ -1,0 +1,1 @@
+{"scopes":[{"name":"dppapiservice","dppPolicyFile":"/security_env/access-rules.json","logins":["dpp_runtime"]}]}

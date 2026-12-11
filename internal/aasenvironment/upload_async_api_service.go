@@ -34,6 +34,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -57,6 +58,8 @@ const (
 	asyncUploadJobManagerKey    = "AASENV-UPLOAD"
 	asyncUploadPoolShare        = 5
 )
+
+var environmentAsyncHandle = regexp.MustCompile(`^AASENV-UPLOAD-[A-Za-z0-9_-]{43}$`)
 
 // UploadOperationHandle identifies one accepted asynchronous upload.
 type UploadOperationHandle struct {
@@ -136,7 +139,7 @@ func (s *UploadAPIService) StartAsyncUpload(ctx context.Context, fileName string
 	if file == nil {
 		return newAsyncUploadErrorResponse(common.NewErrBadRequest("AASENV-UPLOADASYNC-MISSINGFILE uploaded file is required"), http.StatusBadRequest, asyncUploadOperation, "MissingFile"), nil
 	}
-	if s.asyncJobs == nil || s.asyncUploads == nil {
+	if s.asyncJobs == nil || (s.asyncUploads == nil && s.scopedAsyncUploads == nil) {
 		return newAsyncUploadErrorResponse(common.NewInternalServerError("AASENV-UPLOADASYNC-NOTCONFIGURED asynchronous uploads are not configured"), http.StatusInternalServerError, asyncUploadOperation, "NotConfigured"), nil
 	}
 	if response, rejected := rejectUnsupportedUploadFormat(fileName, contentType, file); rejected {
@@ -148,23 +151,26 @@ func (s *UploadAPIService) StartAsyncUpload(ctx context.Context, fileName string
 	}
 
 	executionCtx, cancelExecution := s.asyncJobs.NewExecutionContext(ctx, asyncUploadExecutionTime)
-	handleID, durableUpload, err := s.asyncUploads.Accept(
-		executionCtx,
-		s.asyncJobs,
-		file,
-		auth.OwnerKeyFromContext(ctx),
-		asyncjob.StartOptions{JobKind: asyncUploadJobKind, ExecutionDeadline: time.Now().UTC().Add(asyncUploadExecutionTime)},
-		nil,
-	)
+	job, err := s.acceptUpload(executionCtx, file, fileName, contentType)
 	if err != nil {
 		releaseExecutionSlot()
 		cancelExecution()
 		return mapAsyncUploadAcceptanceError(ctx, err), nil
 	}
-
-	job := asyncUploadJob{handleID: handleID, upload: durableUpload, fileName: fileName, contentType: contentType}
 	go s.runAsyncUpload(executionCtx, job, cancelExecution, releaseExecutionSlot)
-	return commonmodel.Response(http.StatusAccepted, UploadOperationHandle{HandleID: handleID}), nil
+	return commonmodel.Response(http.StatusAccepted, UploadOperationHandle{HandleID: job.handleID}), nil
+}
+
+func (s *UploadAPIService) acceptUpload(ctx context.Context, file common.StagedUpload, fileName, contentType string) (asyncUploadJob, error) {
+	options := asyncjob.StartOptions{JobKind: asyncUploadJobKind, ExecutionDeadline: time.Now().UTC().Add(asyncUploadExecutionTime)}
+	job := asyncUploadJob{fileName: fileName, contentType: contentType}
+	var err error
+	if s.scopedAsyncUploads != nil {
+		job.handleID, job.scoped, err = s.scopedAsyncUploads.Accept(ctx, file, options, fileName, contentType)
+	} else {
+		job.handleID, job.upload, err = s.asyncUploads.Accept(ctx, s.asyncJobs, file, auth.OwnerKeyFromContext(ctx), options, nil)
+	}
+	return job, err
 }
 
 func rejectUnsupportedUploadFormat(fileName string, contentType string, file io.ReadSeeker) (commonmodel.ImplResponse, bool) {
@@ -193,6 +199,7 @@ func mapAsyncUploadAcceptanceError(ctx context.Context, err error) commonmodel.I
 type asyncUploadJob struct {
 	handleID    string
 	upload      *asyncupload.DurableUpload
+	scoped      common.StagedUpload
 	fileName    string
 	contentType string
 }
@@ -210,12 +217,21 @@ func (s *UploadAPIService) runAsyncUpload(ctx context.Context, job asyncUploadJo
 		s.failAsyncUpload(ctx, job, errors.New("AASENV-UPLOADASYNC-PANIC asynchronous upload worker panicked"))
 	}()
 
-	err := job.upload.Consume(ctx, func(ctx context.Context, tx *sql.Tx, file io.ReadSeeker) (any, error) {
-		return s.importAsyncUpload(ctx, tx, job, file)
-	})
+	err := s.consumeAsyncUpload(ctx, job)
 	if err != nil {
 		s.failAsyncUpload(ctx, job, err)
 	}
+}
+
+func (s *UploadAPIService) consumeAsyncUpload(ctx context.Context, job asyncUploadJob) error {
+	if job.scoped != nil {
+		defer func() { _ = job.scoped.Close() }()
+		_, err := s.importAsyncUpload(ctx, nil, job, job.scoped)
+		return err
+	}
+	return job.upload.Consume(ctx, func(ctx context.Context, tx *sql.Tx, file io.ReadSeeker) (any, error) {
+		return s.importAsyncUpload(ctx, tx, job, file)
+	})
 }
 
 func (s *UploadAPIService) importAsyncUpload(ctx context.Context, tx *sql.Tx, job asyncUploadJob, file io.ReadSeeker) (any, error) {
@@ -246,7 +262,7 @@ func completedUploadMessage(fileName string) commonmodel.Message {
 }
 
 func (s *UploadAPIService) failAsyncUpload(ctx context.Context, job asyncUploadJob, cause error) {
-	if closeErr := job.upload.Close(); closeErr != nil {
+	if closeErr := job.close(); closeErr != nil {
 		slog.ErrorContext(ctx, "asynchronous upload staging cleanup failed", "error.code", "AASENV-UPLOADASYNC-CLEANUP", "error", closeErr, "async_job.handle_id", job.handleID)
 	}
 	status, result := failedAsyncUploadResult(ctx, job.handleID, cause)
@@ -255,6 +271,13 @@ func (s *UploadAPIService) failAsyncUpload(ctx context.Context, job asyncUploadJ
 	if err := s.asyncJobs.Fail(persistenceCtx, job.handleID, status, result); err != nil {
 		slog.ErrorContext(persistenceCtx, "asynchronous upload failure could not be recorded", "error.code", "AASENV-UPLOADASYNC-PERSISTFAILURE", "error", err, "async_job.handle_id", job.handleID)
 	}
+}
+
+func (job asyncUploadJob) close() error {
+	if job.scoped != nil {
+		return job.scoped.Close()
+	}
+	return job.upload.Close()
 }
 
 func failedAsyncUploadResult(ctx context.Context, handleID string, cause error) (int, UploadOperationResult) {
@@ -340,7 +363,17 @@ func (s *UploadAPIService) asyncUploadRecord(ctx context.Context, encodedHandleI
 	if s.asyncJobs == nil {
 		return "", asyncjob.Record{}, newAsyncUploadErrorResponse(common.NewInternalServerError("AASENV-UPLOADASYNC-NOTCONFIGURED asynchronous uploads are not configured"), http.StatusInternalServerError, operation, "NotConfigured"), false
 	}
-	record, found, err := s.asyncJobs.GetForOwner(ctx, handleID, auth.OwnerKeyFromContext(ctx))
+	owner := auth.OwnerKeyFromContext(ctx)
+	if s.scopedAsyncUploads != nil {
+		if !environmentAsyncHandle.MatchString(handleID) {
+			return "", asyncjob.Record{}, newAsyncUploadErrorResponse(common.NewErrNotFound("AASENV-UPLOADASYNC-HANDLENOTFOUND operation handle"), http.StatusNotFound, operation, "HandleNotFound"), false
+		}
+		owner = auth.ScopedJobOwnerKey(auth.ClaimsFromContext(ctx))
+	}
+	record, found, err := s.asyncJobs.GetForOwner(ctx, handleID, owner)
+	if s.scopedAsyncUploads != nil && common.IsPostgresErrorCode(err, "42501") {
+		return "", asyncjob.Record{}, newAsyncUploadErrorResponse(common.NewErrDenied("AASENV-UPLOADASYNC-DENIED asynchronous upload access denied"), http.StatusForbidden, operation, "Denied"), false
+	}
 	if err != nil {
 		slog.ErrorContext(ctx, "asynchronous upload state could not be read", "error.code", "AASENV-UPLOADASYNC-READHANDLE", "error", err)
 		return "", asyncjob.Record{}, newAsyncUploadErrorResponse(common.NewInternalServerError(asyncUploadStateReadText), http.StatusInternalServerError, operation, "ReadHandle"), false

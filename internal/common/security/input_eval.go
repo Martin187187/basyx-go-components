@@ -31,14 +31,17 @@ import "github.com/eclipse-basyx/basyx-go-components/internal/common/model/gramm
 // EvalInput is the minimal set of request properties the ABAC engine needs to
 // evaluate a decision.
 type EvalInput struct {
-	Method    string
-	Path      string
-	RoutePath string
-	Claims    Claims
-	Globals   GlobalAttributes
+	indexIdentifierRules bool
+	Method               string
+	Path                 string
+	RoutePath            string
+	Claims               Claims
+	Globals              GlobalAttributes
 
-	objectContext *objectMatchContext
-	rights        []grammar.RightsEnum
+	objectContext       *objectMatchContext
+	rights              []grammar.RightsEnum
+	formulaResource     SemanticResourceKind
+	omitResponseFilters bool
 }
 
 // Claims represents token claims extracted from a verified token.

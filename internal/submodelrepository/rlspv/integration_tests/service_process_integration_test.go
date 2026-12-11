@@ -42,9 +42,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestExistingSubmodelRepositoryExecutable(t *testing.T) {
+func TestProtectedReaderExampleExecutable(t *testing.T) {
 	f := newFixture(t)
-	binary := buildSubmodelRepository(t)
+	binary := buildExample(t)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := listener.Addr().(*net.TCPAddr).Port
@@ -54,7 +54,6 @@ func TestExistingSubmodelRepositoryExecutable(t *testing.T) {
 	// #nosec G204 -- Runs only the repository binary built into this test's temporary directory.
 	command := exec.CommandContext(ctx, binary)
 	command.Env = append(os.Environ(),
-		"RLS_PV_ENABLED=true",
 		"RLS_PV_READER_DSN="+loginDSN(t, "rls_demo_reader", "reader-demo-only"),
 		"RLS_PV_BROKER_DSN="+loginDSN(t, "rls_demo_broker", "broker-demo-only"),
 		"RLS_PV_ISSUER="+f.issuer, "RLS_PV_AUDIENCE=rls-pv",
@@ -102,9 +101,9 @@ func TestExistingSubmodelRepositoryExecutable(t *testing.T) {
 	}
 }
 
-func buildSubmodelRepository(t *testing.T) string {
+func buildExample(t *testing.T) string {
 	t.Helper()
-	name := "submodelrepositoryservice"
+	name := "rlspv-demo"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
@@ -112,7 +111,7 @@ func buildSubmodelRepository(t *testing.T) string {
 	root, err := filepath.Abs("../../../..")
 	require.NoError(t, err)
 	// #nosec G204 -- Uses a fixed repository target and test-owned output path, without request input.
-	command := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./cmd/submodelrepositoryservice")
+	command := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./examples/BaSyxRLSPVExample/cmd")
 	command.Dir = root
 	output, err := command.CombinedOutput()
 	require.NoError(t, err, string(output))

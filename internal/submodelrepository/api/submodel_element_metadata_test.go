@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/FriedJannik/aas-go-sdk/jsonization"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common"
 	"github.com/stretchr/testify/require"
 )
 
@@ -107,7 +108,7 @@ func TestToSubmodelElementMetadataKeepsOnlyMetadataFields(t *testing.T) {
 			element, err := jsonization.SubmodelElementFromJsonable(testCase.element)
 			require.NoError(t, err)
 
-			metadata, err := toSubmodelElementMetadata(element)
+			metadata, err := common.SubmodelElementMetadata(element)
 			require.NoError(t, err)
 
 			fields := make([]string, 0, len(metadata))

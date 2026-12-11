@@ -85,6 +85,23 @@ func ApplyPostgresGuardConfig(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+// ApplyScopedPostgresGuardConfig checks the monotonic guard through the controller's fixed operation.
+func ApplyScopedPostgresGuardConfig(ctx context.Context, db *sql.DB) error {
+	enabled := postgresGuardEnabled(ActiveConfig())
+	query, args, err := goqu.Dialect("postgres").Select(goqu.Func("basyx_enforcement.controller_history_guard", enabled)).Prepared(true).ToSQL()
+	var active bool
+	if err == nil {
+		err = db.QueryRowContext(ctx, query, args...).Scan(&active)
+	}
+	if err != nil {
+		return common.NewInternalServerError("HISTORY-GUARD-SCOPED " + err.Error())
+	}
+	if active && !enabled {
+		return common.NewInternalServerError("HISTORY-GUARD-CONFLICT database guard requires guarded immutability")
+	}
+	return nil
+}
+
 func postgresGuardEnabled(cfg Config) bool {
 	if cfg.Mode == ModeOff {
 		return false

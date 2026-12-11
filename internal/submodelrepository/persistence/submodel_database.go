@@ -31,19 +31,30 @@ import (
 	"context"
 	"crypto/rsa"
 	"database/sql"
+	recorderclient "github.com/eclipse-basyx/basyx-go-components/internal/policyrecorder/client"
 
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/jws"
 	gen "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 )
 
 // SubmodelDatabase is the implementation of the SubmodelRepositoryDatabase interface using PostgreSQL as the underlying database.
 type SubmodelDatabase struct {
+	recorder         *recorderclient.Client
+	strictControl    bool
+	protectedReader  *dbpolicy.Reader
+	protectedWriter  *dbpolicy.Writer
 	db               *sql.DB
 	readerDB         *sql.DB
 	privateKey       *rsa.PrivateKey
 	signingOptions   jws.SigningOptions
 	verificationMode gen.VerificationMode
+}
+
+// SetProtectedReader supplies the fixed database operation for individual Property requests.
+func (s *SubmodelDatabase) SetProtectedReader(reader *dbpolicy.Reader) {
+	s.protectedReader = reader
 }
 
 // SetJWSCertificateChain configures the optional certificate chain embedded in

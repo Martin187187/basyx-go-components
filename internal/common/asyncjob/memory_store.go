@@ -173,6 +173,11 @@ func (s *memoryStore) DeleteExpired(
 	return deleted, nil
 }
 
+// AbandonedJobRecord returns the failure shared by workers that lose their lease.
+func AbandonedJobRecord() Record {
+	return Record{ExecutionState: executionStateFailed, ErrorStatus: http.StatusInternalServerError, ErrorBody: abandonedErrorBody()}
+}
+
 func abandonedErrorBody() map[string]any {
 	return map[string]any{
 		"executionState": executionStateFailed,

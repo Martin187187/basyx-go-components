@@ -12,11 +12,13 @@
 package openapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -430,27 +432,13 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetAllAssetAdminist
 		return
 	}
 
-	var createdFromParam time.Time
-	if query.Has("createdFrom") {
-		parsed, err := parseTime(query.Get("createdFrom"))
-		if err != nil {
-			c.errorHandler(w, r, &ParsingError{Param: "createdFrom", Err: err}, nil)
-			return
-		}
-		createdFromParam = parsed
+	createdFromParam, updatedFromParam, timeErr := parseAASListTimes(query)
+	if timeErr != nil {
+		c.errorHandler(w, r, timeErr, nil)
+		return
 	}
 
-	var updatedFromParam time.Time
-	if query.Has("updatedFrom") {
-		parsed, err := parseTime(query.Get("updatedFrom"))
-		if err != nil {
-			c.errorHandler(w, r, &ParsingError{Param: "updatedFrom", Err: err}, nil)
-			return
-		}
-		updatedFromParam = parsed
-	}
-
-	result, err := c.service.GetAllAssetAdministrationShells(r.Context(), assetIdsParam, idShortParam, limitParam, cursorParam, createdFromParam, updatedFromParam)
+	result, err := c.listShells(r.Context(), assetIdsParam, idShortParam, limitParam, cursorParam, createdFromParam, updatedFromParam)
 	if err != nil {
 		c.errorHandler(w, r, err, &result)
 		return
@@ -519,13 +507,56 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetAllAssetAdminist
 		return
 	}
 
-	result, err := c.service.GetAllAssetAdministrationShellsReference(r.Context(), assetIdsParam, idShortParam, limitParam, cursorParam)
+	createdFromParam, updatedFromParam, timeErr := parseAASListTimes(query)
+	if timeErr != nil {
+		c.errorHandler(w, r, timeErr, nil)
+		return
+	}
+
+	result, err := c.service.GetAllAssetAdministrationShellsReference(r.Context(), assetIdsParam, idShortParam, limitParam, cursorParam, createdFromParam, updatedFromParam)
 	if err != nil {
 		c.errorHandler(w, r, err, &result)
 		return
 	}
 
 	_ = EncodeJSONResponse(result.Body, &result.Code, w)
+}
+
+type aasListTimeFilterServicer interface {
+	GetAllAssetAdministrationShellsWithTimeFilters(context.Context, []string, string, int32, string, *AASListTimeCutoff, *AASListTimeCutoff) (model.ImplResponse, error)
+}
+
+func (c *AssetAdministrationShellRepositoryAPIAPIController) listShells(ctx context.Context, assetIDs []string, idShort string, limit int32, cursor string, createdFrom, updatedFrom *AASListTimeCutoff) (model.ImplResponse, error) {
+	if service, ok := c.service.(aasListTimeFilterServicer); ok {
+		return service.GetAllAssetAdministrationShellsWithTimeFilters(ctx, assetIDs, idShort, limit, cursor, createdFrom, updatedFrom)
+	}
+	return c.service.GetAllAssetAdministrationShells(ctx, assetIDs, idShort, limit, cursor, timeFilterValue(createdFrom), timeFilterValue(updatedFrom))
+}
+
+func timeFilterValue(value *AASListTimeCutoff) time.Time {
+	if value == nil {
+		return time.Time{}
+	}
+	return value.Time()
+}
+
+func parseAASListTimes(query url.Values) (*AASListTimeCutoff, *AASListTimeCutoff, error) {
+	var timestamps [2]*AASListTimeCutoff
+	for index, name := range []string{"createdFrom", "updatedFrom"} {
+		if !query.Has(name) {
+			continue
+		}
+		value := query.Get(name)
+		if strings.TrimSpace(value) == "" {
+			return nil, nil, &ParsingError{Param: name, Err: errors.New("expected a date-time value")}
+		}
+		parsed, err := common.ParsePreciseISO8601DateTime(value)
+		if err != nil {
+			return nil, nil, &ParsingError{Param: name, Err: err}
+		}
+		timestamps[index] = &parsed
+	}
+	return timestamps[0], timestamps[1], nil
 }
 
 // GetAssetAdministrationShellById - Returns a specific Asset Administration Shell
@@ -1567,9 +1598,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetSubmodelElementB
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -1614,9 +1645,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) PutSubmodelElementB
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -1675,9 +1706,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) PostSubmodelElement
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -1712,8 +1743,7 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) PostSubmodelElement
 	}
 
 	if result.Code == http.StatusCreated {
-		if idShort := submodelElementParam.IDShort(); idShort != nil && *idShort != "" {
-			childPath := joinIDShortPath(idShortPathParam, *idShort)
+		if childPath := result.CreatedSubmodelElementPath(idShortPathParam, submodelElementParam.IDShort()); childPath != "" {
 			location := c.buildSubmodelElementLocationFromEncodedIdentifier(r, aasIdentifierParam, submodelIdentifierParam, childPath)
 			if location != "" {
 				w.Header().Set("Location", location)
@@ -1739,9 +1769,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) DeleteSubmodelEleme
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -1775,9 +1805,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) PatchSubmodelElemen
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -1841,9 +1871,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetSubmodelElementB
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -1884,9 +1914,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) PatchSubmodelElemen
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -1946,9 +1976,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetSubmodelElementB
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -1999,9 +2029,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) PatchSubmodelElemen
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2058,9 +2088,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetSubmodelElementB
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2099,9 +2129,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetSubmodelElementB
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2138,9 +2168,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetFileByPathAasRep
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2171,9 +2201,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) PutFileByPathAasRep
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2214,9 +2244,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) DeleteFileByPathAas
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2244,9 +2274,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) InvokeOperationAasR
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2289,9 +2319,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) InvokeOperationValu
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2334,9 +2364,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) InvokeOperationAsyn
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2380,9 +2410,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) InvokeOperationAsyn
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2430,9 +2460,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetOperationAsyncSt
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2473,9 +2503,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetOperationAsyncRe
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 
@@ -2515,9 +2545,9 @@ func (c *AssetAdministrationShellRepositoryAPIAPIController) GetOperationAsyncRe
 		return
 	}
 
-	idShortPathParam := chi.URLParam(r, "idShortPath")
-	if idShortPathParam == "" {
-		c.errorHandler(w, r, &RequiredError{"idShortPath"}, nil)
+	idShortPathParam, idShortPathErr := routedIDShortPath(r)
+	if idShortPathErr != nil {
+		c.errorHandler(w, r, idShortPathErr, nil)
 		return
 	}
 

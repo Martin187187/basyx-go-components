@@ -249,7 +249,7 @@ func readMultipartUploadFields(
 }
 
 func normalizeMultipartReadError(err error, maximum int64) error {
-	if IsErrPayloadTooLarge(err) || IsInternalServerError(err) || IsErrServiceUnavailable(err) {
+	if IsErrPayloadTooLarge(err) || IsInternalServerError(err) || IsErrServiceUnavailable(err) || IsErrDenied(err) {
 		return err
 	}
 	var maxBytesError *http.MaxBytesError

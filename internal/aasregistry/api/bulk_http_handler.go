@@ -53,9 +53,14 @@ func (h *BulkHTTPHandler) RegisterRoutes(router chi.Router, includeAsyncLookupRo
 	router.Delete("/bulk/shell-descriptors", h.deleteBulkAssetAdministrationShellDescriptorsByID)
 
 	if includeAsyncLookupRoutes {
-		router.Get("/bulk/status/{handleId}", h.getBulkJobStatus)
-		router.Get("/bulk/result/{handleId}", h.getBulkJobResult)
+		h.RegisterLookupRoutes(router)
 	}
+}
+
+// RegisterLookupRoutes adds the independent status and terminal result operations.
+func (h *BulkHTTPHandler) RegisterLookupRoutes(router chi.Router) {
+	router.Get("/bulk/status/{handleId}", h.getBulkJobStatus)
+	router.Get("/bulk/result/{handleId}", h.getBulkJobResult)
 }
 
 func (h *BulkHTTPHandler) createBulkAssetAdministrationShellDescriptors(w http.ResponseWriter, r *http.Request) {

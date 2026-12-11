@@ -47,6 +47,7 @@ import (
 	aastypes "github.com/FriedJannik/aas-go-sdk/types"
 	aasxmlization "github.com/FriedJannik/aas-go-sdk/xmlization"
 	aasx "github.com/aas-core-works/aas-package3-golang/v2"
+	aasrepositorydb "github.com/eclipse-basyx/basyx-go-components/internal/aasrepository/persistence"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/asyncjob"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/asyncupload"
@@ -54,6 +55,7 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 )
 
 // UploadAPIService imports uploaded AAS Environments synchronously and as
@@ -64,7 +66,9 @@ type UploadAPIService struct {
 	submodelRepositoryService submodelRepositoryUploadWriter
 	asyncJobs                 *asyncjob.Manager
 	asyncUploads              *asyncupload.Store
+	scopedAsyncUploads        *dbpolicy.EnvironmentAsyncJobs
 	transaction               *sql.Tx
+	protected                 *protectedEnvironmentUpload
 }
 
 // UploadServiceOption configures an UploadAPIService.
@@ -168,7 +172,7 @@ func (s *UploadAPIService) handleAASXUpload(ctx context.Context, fileName string
 		_ = packageReader.Close()
 	}()
 
-	if err = s.processAASXPackage(ctx, fileName, contentType, packageReader); err != nil {
+	if err = s.processAASXPackage(ctx, fileName, contentType, packageReader, file); err != nil {
 		return newUploadErrorResponse(uploadProcessingStatus(err), "AASENV-HANDLEUPLOAD-PROCESSAASX", err)
 	}
 
@@ -207,7 +211,7 @@ func (s *UploadAPIService) handleJSONUpload(ctx context.Context, fileName string
 		return newUploadErrorResponse(http.StatusBadRequest, "AASENV-HANDLEUPLOAD-PARSEJSONENVIRONMENT", err)
 	}
 
-	if err = s.processEnvironment(ctx, fileName, contentType, environment); err != nil {
+	if err = s.importUpload(ctx, file, environmentImport{environment: environment}); err != nil {
 		return newUploadErrorResponse(uploadProcessingStatus(err), "AASENV-HANDLEUPLOAD-PROCESSJSONENVIRONMENT", err)
 	}
 
@@ -245,7 +249,7 @@ func (s *UploadAPIService) handleXMLUpload(ctx context.Context, fileName string,
 		)
 	}
 
-	if err = s.processEnvironment(ctx, fileName, contentType, environment); err != nil {
+	if err = s.importUpload(ctx, file, environmentImport{environment: environment}); err != nil {
 		return newUploadErrorResponse(uploadProcessingStatus(err), "AASENV-HANDLEUPLOAD-PROCESSXMLENVIRONMENT", err)
 	}
 
@@ -260,17 +264,23 @@ func (s *UploadAPIService) handleXMLUpload(ctx context.Context, fileName string,
 	}), nil
 }
 
-func (s *UploadAPIService) processAASXPackage(ctx context.Context, fileName string, _ string, packageReader *aasx.PackageRead) error {
+func (s *UploadAPIService) processAASXPackage(ctx context.Context, fileName string, _ string, packageReader *aasx.PackageRead, file io.ReadSeeker) error {
 	specPart, environment, err := ReadEnvironmentFromAASXSpec(packageReader, fileName)
 	if err != nil {
 		return err
+	}
+	if s.protected != nil {
+		if err = s.protected.importFilePackage(ctx, file, packageReader, specPart, environment); err != nil {
+			return fmt.Errorf("AASENV-PROCESSENV-ROLLEDBACK upload rejected, nothing from the uploaded environment was stored: %w", err)
+		}
+		return nil
 	}
 	binaryContent, err := digestAASXBinaryContent(ctx, packageReader, specPart, environment)
 	if err != nil {
 		return err
 	}
 
-	return s.importEnvironment(ctx, environmentImport{
+	return s.importUpload(ctx, file, environmentImport{
 		environment:   environment,
 		binaryContent: binaryContent,
 		storePackageParts: func(txCtx context.Context, tx *sql.Tx) error {
@@ -282,8 +292,14 @@ func (s *UploadAPIService) processAASXPackage(ctx context.Context, fileName stri
 	})
 }
 
-func (s *UploadAPIService) processEnvironment(ctx context.Context, _ string, _ string, environment aastypes.IEnvironment) error {
-	return s.importEnvironment(ctx, environmentImport{environment: environment})
+func (s *UploadAPIService) importUpload(ctx context.Context, file io.ReadSeeker, upload environmentImport) error {
+	if s.protected != nil {
+		if err := s.protected.importDocument(ctx, file, upload); err != nil {
+			return fmt.Errorf("AASENV-PROCESSENV-ROLLEDBACK upload rejected, nothing from the uploaded environment was stored: %w", err)
+		}
+		return nil
+	}
+	return s.importEnvironment(ctx, upload)
 }
 
 // environmentImport is one uploaded environment, the binary content its
@@ -304,7 +320,8 @@ func (s *UploadAPIService) importEnvironment(ctx context.Context, upload environ
 	}
 	ctx = common.WithWriterPostgresReads(ctx)
 	err := s.inUploadTransaction(func(tx *sql.Tx) error {
-		if err := s.lockEnvironmentImport(ctx, tx, upload); err != nil {
+		ctx, err := s.lockEnvironmentImport(ctx, tx, upload)
+		if err != nil {
 			return err
 		}
 		if err := s.storeEnvironmentResources(ctx, tx, upload.environment); err != nil {
@@ -359,38 +376,42 @@ func (s *UploadAPIService) storeEnvironmentResources(ctx context.Context, tx *sq
 	return s.storeEnvironmentShells(ctx, tx, environment.AssetAdministrationShells())
 }
 
-// lockEnvironmentImport takes every lock the upload needs before its first
-// write and in one global order: the resource locks of the Concept
+// lockEnvironmentImport takes the upload's locks before its first write in
+// one global order: the Shell creation locks; the resource locks of the Concept
 // Descriptions, Submodels and Shells, each sorted; then the locks of every AAS
 // descriptor that registry synchronization may update, sorted; then the
 // advisory content locks of the incoming binaries, sorted by digest; then the
 // canonical content rows the upload may reference or release, sorted by id.
 // Concurrent uploads therefore wait for each other instead of acquiring locks
 // in opposite orders and deadlocking.
-func (s *UploadAPIService) lockEnvironmentImport(ctx context.Context, tx *sql.Tx, upload environmentImport) error {
+func (s *UploadAPIService) lockEnvironmentImport(ctx context.Context, tx *sql.Tx, upload environmentImport) (context.Context, error) {
 	environment := upload.environment
 	submodelIDs := identifiablesIDs(environment.Submodels())
 	shellIDs := identifiablesIDs(environment.AssetAdministrationShells())
+	ctx, err := aasrepositorydb.LockShellCreateIdentifiersTx(ctx, tx, shellIDs)
+	if err != nil {
+		return nil, err
+	}
 	if err := history.AcquireMutationLocksTx(ctx, tx, history.TableConcept, identifiablesIDs(environment.ConceptDescriptions())); err != nil {
-		return fmt.Errorf("AASENV-PROCESSENV-LOCKCD failed to lock the uploaded Concept Descriptions: %w", err)
+		return nil, fmt.Errorf("AASENV-PROCESSENV-LOCKCD failed to lock the uploaded Concept Descriptions: %w", err)
 	}
 	if err := history.AcquireMutationLocksTx(ctx, tx, history.TableSubmodel, submodelIDs); err != nil {
-		return fmt.Errorf("AASENV-PROCESSENV-LOCKSM failed to lock the uploaded Submodels: %w", err)
+		return nil, fmt.Errorf("AASENV-PROCESSENV-LOCKSM failed to lock the uploaded Submodels: %w", err)
 	}
 	if err := history.AcquireMutationLocksTx(ctx, tx, history.TableAAS, shellIDs); err != nil {
-		return fmt.Errorf("AASENV-PROCESSENV-LOCKAAS failed to lock the uploaded Asset Administration Shells: %w", err)
+		return nil, fmt.Errorf("AASENV-PROCESSENV-LOCKAAS failed to lock the uploaded Asset Administration Shells: %w", err)
 	}
 	if err := s.lockDescriptorSync(ctx, tx, submodelIDs, shellIDs); err != nil {
-		return fmt.Errorf("AASENV-PROCESSENV-LOCKDESC failed to lock the synchronized Asset Administration Shell descriptors: %w", err)
+		return nil, fmt.Errorf("AASENV-PROCESSENV-LOCKDESC failed to lock the synchronized Asset Administration Shell descriptors: %w", err)
 	}
 	if err := binarycontent.LockContentDigestsTx(ctx, tx, upload.binaryContent); err != nil {
-		return fmt.Errorf("AASENV-PROCESSENV-LOCKBINARY failed to lock the uploaded binary content: %w", err)
+		return nil, fmt.Errorf("AASENV-PROCESSENV-LOCKBINARY failed to lock the uploaded binary content: %w", err)
 	}
 	owners := binarycontent.ContentOwners{SubmodelIdentifiers: submodelIDs, AASIdentifiers: shellIDs}
 	if err := binarycontent.LockAffectedContentRowsTx(ctx, tx, owners, upload.binaryContent); err != nil {
-		return fmt.Errorf("AASENV-PROCESSENV-LOCKCONTENT failed to lock the binary content referenced by the upload: %w", err)
+		return nil, fmt.Errorf("AASENV-PROCESSENV-LOCKCONTENT failed to lock the binary content referenced by the upload: %w", err)
 	}
-	return nil
+	return ctx, nil
 }
 
 func (s *UploadAPIService) lockDescriptorSync(ctx context.Context, tx *sql.Tx, submodelIDs []string, shellIDs []string) error {
@@ -1160,19 +1181,12 @@ func (s *UploadAPIService) storeAASXThumbnailForShell(
 	thumbnailPart *aasx.Part,
 	resolvedThumbnailURI string,
 ) error {
-	thumbnailName := filepath.Base(resolvedThumbnailURI)
-	if strings.TrimSpace(thumbnailName) == "" || thumbnailName == "." || thumbnailName == "/" {
-		thumbnailName = "thumbnail.bin"
-	}
-
 	partStream, err := openLimitedAASXPart(thumbnailPart, common.AASXLimitsFromContext(ctx).MaxThumbnailSizeBytes, "thumbnail")
 	if err != nil {
 		return fmt.Errorf("AASENV-UPLDTHUMB-OPENSTREAM failed to open thumbnail for Asset Administration Shell '%s': %w", aas.ID(), err)
 	}
-	uploadErr := s.persistence.AASRepository.PutThumbnailByAASIDReaderInTransaction(ctx, tx, aas.ID(), partStream, binarycontent.UploadDeclaration{
-		FileName:     thumbnailName,
-		ContentTypes: []string{defaultThumbnailContentType(aas), thumbnailPart.ContentType},
-	})
+	declaration := thumbnailUploadDeclaration(aas, thumbnailPart, resolvedThumbnailURI)
+	uploadErr := s.persistence.AASRepository.PutThumbnailByAASIDReaderInTransaction(ctx, tx, aas.ID(), partStream, declaration)
 	closeErr := partStream.Close()
 	if uploadErr != nil {
 		return fmt.Errorf("AASENV-UPLDTHUMB-UPLOAD failed to store thumbnail for Asset Administration Shell '%s': %w", aas.ID(), uploadErr)
@@ -1181,6 +1195,14 @@ func (s *UploadAPIService) storeAASXThumbnailForShell(
 		return fmt.Errorf("AASENV-UPLDTHUMB-CLOSESTREAM failed to close thumbnail for Asset Administration Shell '%s': %w", aas.ID(), closeErr)
 	}
 	return nil
+}
+
+func thumbnailUploadDeclaration(aas aastypes.IAssetAdministrationShell, thumbnail *aasx.Part, resolvedURI string) binarycontent.UploadDeclaration {
+	name := filepath.Base(resolvedURI)
+	if strings.TrimSpace(name) == "" || name == "." || name == "/" {
+		name = "thumbnail.bin"
+	}
+	return binarycontent.UploadDeclaration{FileName: name, ContentTypes: []string{defaultThumbnailContentType(aas), thumbnail.ContentType}}
 }
 
 func defaultThumbnailContentType(aas aastypes.IAssetAdministrationShell) string {
@@ -1388,17 +1410,16 @@ func resolveAASXThumbnailPartForAAS(
 }
 
 func matchesSupplementaryTarget(fileValue string, specURI *url.URL, supplementaryURI *url.URL) bool {
-	reference := strings.TrimSpace(fileValue)
-	if reference == "" {
-		return false
-	}
-	if strings.HasPrefix(reference, "http://") || strings.HasPrefix(reference, "https://") {
-		return false
-	}
+	target := supplementaryMatchTarget(fileValue, specURI)
+	return target != "" && target == normalizePartURI(supplementaryURI)
+}
 
-	resolvedReference := resolveReferenceAgainstSpec(reference, specURI)
-	resolvedSupplementary := normalizePartURI(supplementaryURI)
-	return resolvedReference != "" && resolvedReference == resolvedSupplementary
+func supplementaryMatchTarget(fileValue string, specURI *url.URL) string {
+	reference := strings.TrimSpace(fileValue)
+	if reference == "" || strings.HasPrefix(reference, "http://") || strings.HasPrefix(reference, "https://") {
+		return ""
+	}
+	return resolveReferenceAgainstSpec(reference, specURI)
 }
 
 func resolveReferenceAgainstSpec(reference string, specURI *url.URL) string {
@@ -1540,6 +1561,8 @@ func uploadProcessingStatus(err error) int {
 		return http.StatusForbidden
 	case common.IsErrConflict(err):
 		return http.StatusConflict
+	case common.IsErrServiceUnavailable(err):
+		return http.StatusServiceUnavailable
 	case common.IsInternalServerError(err):
 		return http.StatusInternalServerError
 	default:

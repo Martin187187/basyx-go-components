@@ -48,13 +48,19 @@ var ErrNotReady = errors.New("REBAC-COORDINATOR-NOTREADY relationship-based auth
 // auth.ReBACResolver and auth.ReBACState. All relationships live in
 // PostgreSQL and are evaluated there, so changes take effect at commit.
 type Coordinator struct {
-	db             *sql.DB
-	claims         ClaimNames
-	routes         routeMatrix
-	management     map[string]struct{}
-	administrators []common.ReBACAdministrator
-	ready          atomic.Bool
-	metrics        instruments
+	guardedAdmissions map[string]func(context.Context) (bool, error)
+	db                *sql.DB
+	claims            ClaimNames
+	routes            routeMatrix
+	management        map[string]struct{}
+	administrators    []common.ReBACAdministrator
+	ready             atomic.Bool
+	scopedStorage     bool
+	manager           ManagementBinder
+	pointRead         func(context.Context, string, string) (bool, error)
+	strictReader      bool
+	identifierPages   map[string]bool
+	metrics           instruments
 
 	abacProvider      auth.AccessModelProvider
 	abacImplicitCasts bool
@@ -64,12 +70,14 @@ type Coordinator struct {
 // with 503 until MarkReady is called.
 func NewCoordinator(db *sql.DB, cfg common.ReBACConfig, administrators []common.ReBACAdministrator) *Coordinator {
 	return &Coordinator{
-		db:             db,
-		claims:         ClaimNames{Subject: cfg.SubjectClaim, Groups: cfg.GroupClaim},
-		routes:         newRouteMatrix(),
-		management:     map[string]struct{}{},
-		administrators: administrators,
-		metrics:        newInstruments(),
+		db:                db,
+		claims:            ClaimNames{Subject: cfg.SubjectClaim, Groups: cfg.GroupClaim},
+		routes:            newRouteMatrix(),
+		management:        map[string]struct{}{},
+		identifierPages:   map[string]bool{},
+		guardedAdmissions: make(map[string]func(context.Context) (bool, error)),
+		administrators:    administrators,
+		metrics:           newInstruments(),
 	}
 }
 
@@ -103,6 +111,106 @@ func (c *Coordinator) IsManagementRoute(route auth.ReBACRoute) bool {
 
 func (c *Coordinator) registerManagementRoute(method string, pattern string) {
 	c.management[routeKey(method, pattern)] = struct{}{}
+}
+
+// SetPointReadAdmission connects the signed reader used by the same guarded element route.
+func (r *Runtime) SetPointReadAdmission(check func(context.Context, string, string) (bool, error), strictControl bool) {
+	if r != nil {
+		r.Coordinator.pointRead = check
+		r.Coordinator.strictReader = strictControl && check != nil
+	}
+}
+
+// RegisterIdentifierPage records the exact installed read that delegates identifier visibility to the database.
+func (r *Runtime) RegisterIdentifierPage(pattern string) {
+	if r == nil || r.Coordinator.pointRead == nil {
+		return
+	}
+	switch pattern {
+	case auth.AssetLinkLookupPattern, "/query/shells", "/query/submodels", auth.SubmodelDescriptorQueryPattern, auth.ConceptDescriptionQueryPattern, auth.ShellDescriptorQueryPattern:
+		r.Coordinator.identifierPages[routeKey("POST", pattern)] = true
+	default:
+		if pattern != auth.AssetIDLookupPattern && pattern != "/shells/$reference" && pattern != "/shells" && pattern != "/concept-descriptions" && pattern != "/packages" && pattern != "/submodel-descriptors" && pattern != auth.ShellDescriptorCollection && !auth.IsProtectedSubmodelPage(pattern) {
+			return
+		}
+		r.Coordinator.identifierPages[routeKey("GET", pattern)] = true
+	}
+}
+
+// RegisterSubmodelPages delegates visible member selection for the installed collection representations.
+func (r *Runtime) RegisterSubmodelPages() {
+	for _, pattern := range auth.ProtectedSubmodelPages() {
+		r.RegisterIdentifierPage(pattern)
+	}
+}
+
+// SetGuardedAdmission registers a scoped permission check for an exact route before serving requests.
+func (r *Runtime) SetGuardedAdmission(method, pattern string, check func(context.Context) (bool, error)) {
+	if r != nil && check != nil {
+		r.Coordinator.guardedAdmissions[routeKey(method, pattern)] = check
+	}
+}
+
+// GuardedAdmission checks relationship-only access before the handler parses its input.
+// The bound database operation reevaluates grants and policy when reading or writing.
+func (c *Coordinator) GuardedAdmission(ctx context.Context, route auth.ReBACRoute, abacAllowed bool) (allowed, handled bool, err error) {
+	check := c.guardedAdmissions[routeKey(route.Method, route.Pattern)]
+	if check == nil {
+		return false, false, nil
+	}
+	if !c.Ready() {
+		return false, true, auth.ErrReBACUnavailable
+	}
+	if abacAllowed {
+		return false, true, nil
+	}
+	allowed, err = check(ctx)
+	return allowed, true, err
+}
+
+// GuardedIdentifierPage delegates list filtering to the installed reader on the exact query route.
+func (c *Coordinator) GuardedIdentifierPage(route auth.ReBACRoute) bool {
+	return (c.strictReader || c.manager != nil) && c.pointRead != nil && c.Ready() && c.identifierPages[routeKey(route.Method, route.Pattern)]
+}
+
+// DeferPointRead identifies full element GETs whose final handler checks the same scoped relationship in its read transaction.
+func (c *Coordinator) DeferPointRead(ctx context.Context, route auth.ReBACRoute) bool {
+	if !c.strictReader || !c.Ready() || route.Method != "GET" || route.Pattern != auth.ElementReadPattern {
+		return false
+	}
+	cfg, configured := common.ConfigFromContext(ctx)
+	if !configured || !cfg.PolicyEnforcementEnabled || (cfg.History.AuditIdentityMode != "" && cfg.History.AuditIdentityMode != "none") {
+		return false
+	}
+	id, err := common.DecodeAPIIdentifier(route.Params[paramSubmodel])
+	element := route.Params[paramPath]
+	op, ok := auth.OperationFromContext(ctx)
+	return err == nil && id != "" && common.IsConcreteIDShortPath(element) && ok &&
+		op.Method == route.Method && common.MatchesResourcePath(op.Path, "/submodels/", id, "/submodel-elements/"+element)
+}
+
+// GuardedPointRead checks a direct read before PostgreSQL projects its representation.
+func (c *Coordinator) GuardedPointRead(ctx context.Context, route auth.ReBACRoute) (bool, bool, error) {
+	root := route.Pattern == auth.AssetLinkEntryPattern || auth.IsProtectedShellRead(route.Pattern) || route.Pattern == auth.ShellDescriptorPattern || route.Pattern == auth.SubmodelDescriptorPattern || route.Pattern == auth.ConceptDescriptionPattern || auth.IsProtectedSubmodelRoot(route.Pattern)
+	if c.pointRead == nil || route.Method != "GET" || (!root && !auth.IsProtectedSubmodelRead(route.Pattern)) {
+		return false, false, nil
+	}
+	if !c.Ready() {
+		return true, false, ErrNotReady
+	}
+	param := paramSubmodel
+	if route.Pattern == auth.AssetLinkEntryPattern || auth.IsProtectedShellRead(route.Pattern) || route.Pattern == auth.ShellDescriptorPattern {
+		param = paramAAS
+	} else if route.Pattern == auth.ConceptDescriptionPattern {
+		param = paramCD
+	}
+	id, err := common.DecodeString(route.Params[param])
+	element := route.Params[paramPath]
+	if err != nil || id == "" || (element == "" && !root) {
+		return true, false, nil
+	}
+	ok, err := c.pointRead(ctx, id, element)
+	return true, ok, err
 }
 
 // Resolve returns the grants of a covered request that ABAC does not allow
@@ -225,7 +333,7 @@ func (r *resolution) resolveIdentifiable(ctx context.Context, spec routeSpec) er
 		return r.resolveCreate(ctx, spec.kind)
 	}
 	if !found {
-		return nil
+		return r.resolveMissingWriteTarget(ctx, spec)
 	}
 	permission, rights := spec.relation, r.rights()
 	if spec.action == actionUpsert {
@@ -235,6 +343,7 @@ func (r *resolution) resolveIdentifiable(ctx context.Context, spec routeSpec) er
 	if err != nil || !allowed {
 		return err
 	}
+	r.bindMissingWriteTarget(spec)
 	if err = r.allowObject(spec.kind, permission, authUUID, rights); err != nil {
 		return err
 	}
@@ -244,6 +353,27 @@ func (r *resolution) resolveIdentifiable(ctx context.Context, spec routeSpec) er
 		}
 	}
 	return nil
+}
+
+func (r *resolution) resolveMissingWriteTarget(ctx context.Context, spec routeSpec) error {
+	if spec.missingWriteRight == "" {
+		return nil
+	}
+	admin, err := isRepositoryAdmin(ctx, r.db(), spec.kind, r.keys)
+	if err == nil && admin {
+		r.bindMissingWriteTarget(spec)
+	}
+	return err
+}
+
+func (r *resolution) bindMissingWriteTarget(spec routeSpec) {
+	if spec.missingWriteRight == "" {
+		return
+	}
+	kind, keys := spec.kind, r.keys
+	r.grants.AllowMissingWriteTarget(kind.Semantic, spec.missingWriteRight, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		return isRepositoryAdmin(ctx, tx, kind, keys)
+	})
 }
 
 // allowObject grants one object as a live query, together with the objects

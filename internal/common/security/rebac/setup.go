@@ -89,6 +89,7 @@ func Setup(ctx context.Context, cfg *common.Config, db *sql.DB) (*Runtime, error
 		return nil, err
 	}
 	coordinator := NewCoordinator(db, cfg.ReBAC, administrators)
+	coordinator.scopedStorage = cfg.PolicyEnforcementEnabled
 	report, err := coordinator.ReconcileOrphans(ctx)
 	if err != nil {
 		return nil, err

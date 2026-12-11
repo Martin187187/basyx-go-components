@@ -31,7 +31,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 	"regexp"
 	"testing"
 	"time"
@@ -40,6 +39,7 @@ import (
 	"github.com/FriedJannik/aas-go-sdk/jsonization"
 	"github.com/FriedJannik/aas-go-sdk/types"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
@@ -373,7 +373,7 @@ func TestGetSubmodelsSemanticKeyFilterDoesNotRestoreMaskedParent(t *testing.T) {
 	mock.ExpectQuery(`SELECT .*"semantic_id_visible".*FROM .*"submodel"`).
 		WillReturnRows(mainRows).
 		RowsWillBeClosed()
-	mock.ExpectQuery(`SELECT .*FROM "submodel" AS "s".*"s"\."id" = ANY`).
+	mock.ExpectQuery(`SELECT .*FROM "submodel" AS "submodel".*"submodel"\."id" = ANY`).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"owner_id",
 			"ref_type",
@@ -818,7 +818,7 @@ func TestAddSubmodelElementWithPathSubmodelNotFoundRollsBack(t *testing.T) {
 	mock.ExpectQuery(`SELECT .*FROM "submodel"`).WillReturnError(sql.ErrNoRows)
 	mock.ExpectRollback()
 
-	err = sut.AddSubmodelElementWithPath(contextWithABACDisabled(t), "missing", "container", elem)
+	_, err = sut.AddSubmodelElementWithPath(contextWithABACDisabled(t), "missing", "container", elem)
 	require.Error(t, err)
 	require.True(t, common.IsErrNotFound(err))
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -881,7 +881,7 @@ func TestAddSubmodelElementWithPathHiddenParentDoesNotLeakExistenceOrType(t *tes
 			}
 			mock.ExpectRollback()
 
-			err = sut.AddSubmodelElementWithPath(contextWithRestrictedCreateSubmodel(t), "sm", "container", element)
+			_, err = sut.AddSubmodelElementWithPath(contextWithRestrictedCreateSubmodel(t), "sm", "container", element)
 			require.EqualError(t, err, "404 Not Found: SMREPO-ADDSMEBYPATH-PARENTNOTFOUND Submodel element with path 'container' not found")
 			require.True(t, common.IsErrNotFound(err))
 			require.False(t, common.IsErrBadRequest(err))
@@ -920,52 +920,72 @@ func TestAddSubmodelElementWithPathUnrestrictedDuplicateReturnsConflict(t *testi
 		WillReturnRows(sqlmock.NewRows([]string{"next_position", "collision_path", "first_node_id"}).AddRow(3, "container[0]", nil))
 	mock.ExpectRollback()
 
-	err = sut.AddSubmodelElementWithPath(contextWithABACDisabled(t), "sm", "container", element)
+	_, err = sut.AddSubmodelElementWithPath(contextWithABACDisabled(t), "sm", "container", element)
 	require.Error(t, err)
 	require.Truef(t, common.IsErrConflict(err), "got %v", err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestAddSubmodelElementWithPathInTransactionUsesOnlyTransactionConnection(t *testing.T) {
-	t.Parallel()
+	for _, test := range []struct {
+		name         string
+		modelType    types.ModelType
+		expectedPath string
+	}{
+		{"collection", types.ModelTypeSubmodelElementCollection, "container.Created"},
+		{"list", types.ModelTypeSubmodelElementList, "container[3]"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	defer func() {
-		_ = db.Close()
-	}()
-	db.SetMaxOpenConns(1)
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer func() {
+				_ = db.Close()
+			}()
+			db.SetMaxOpenConns(1)
 
-	sut := &SubmodelDatabase{db: db}
-	element := types.NewProperty(types.DataTypeDefXSDString)
-	idShort := "Created"
-	element.SetIDShort(&idShort)
+			sut := &SubmodelDatabase{db: db}
+			element := types.NewProperty(types.DataTypeDefXSDString)
+			idShort := "Created"
+			if test.modelType == types.ModelTypeSubmodelElementCollection {
+				element.SetIDShort(&idShort)
+			} else {
+				idShort = ""
+			}
 
-	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT .*FROM \(SELECT .*FROM "submodel" AS "sm_lock".*FOR KEY SHARE.*\) AS "sm".*JOIN "submodel_element" AS "parent".*FOR UPDATE OF "parent"`).
-		WithArgs("sm", "container").
-		WillReturnRows(sqlmock.NewRows([]string{
-			"submodel_id",
-			"parent_id",
-			"root_sme_id",
-			"model_type",
-			"child_depth",
-		}).AddRow(42, 7, 7, types.ModelTypeSubmodelElementCollection, 2))
-	mock.ExpectQuery(`WITH child_insert_state AS .*MAX.*FROM "submodel_element" AS "child".*"collision_path".*SELECT "next_position", "collision_path", CASE.*nextval.*first_node_id`).
-		WithArgs(7, 42, 7, "Created", 1, "submodel_element", "id").
-		WillReturnRows(sqlmock.NewRows([]string{"next_position", "collision_path", "first_node_id"}).AddRow(3, nil, 101))
-	mock.ExpectExec(`(?s)INSERT INTO "submodel_element".*INSERT INTO "property_element"`).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectRollback()
+			mock.ExpectBegin()
+			mock.ExpectQuery(`SELECT .*FROM \(SELECT .*FROM "submodel" AS "sm_lock".*FOR KEY SHARE.*\) AS "sm".*JOIN "submodel_element" AS "parent".*FOR UPDATE OF "parent"`).
+				WithArgs("sm", "container").
+				WillReturnRows(sqlmock.NewRows([]string{
+					"submodel_id",
+					"parent_id",
+					"root_sme_id",
+					"model_type",
+					"child_depth",
+				}).AddRow(42, 7, 7, test.modelType, 2))
+			insertState := mock.ExpectQuery(`WITH child_insert_state AS .*MAX.*FROM "submodel_element" AS "child".*"collision_path".*SELECT "next_position", "collision_path", CASE.*nextval.*first_node_id`)
+			if test.modelType == types.ModelTypeSubmodelElementCollection {
+				insertState.WithArgs(7, 42, 7, idShort, 1, "submodel_element", "id")
+			} else {
+				insertState.WithArgs(7, "submodel_element", "id")
+			}
+			insertState.WillReturnRows(sqlmock.NewRows([]string{"next_position", "collision_path", "first_node_id"}).AddRow(3, nil, 101))
+			mock.ExpectExec(`(?s)INSERT INTO "submodel_element".*INSERT INTO "property_element"`).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectRollback()
 
-	ctx, cancel := context.WithTimeout(contextWithABACDisabled(t), time.Second)
-	defer cancel()
-	tx, err := db.BeginTx(ctx, nil)
-	require.NoError(t, err)
-	_, err = sut.addSubmodelElementWithPathInTransaction(ctx, tx, "sm", "container", element)
-	require.NoError(t, err)
-	require.NoError(t, tx.Rollback())
-	require.NoError(t, mock.ExpectationsWereMet())
+			ctx, cancel := context.WithTimeout(contextWithABACDisabled(t), time.Second)
+			defer cancel()
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			createdPath, err := sut.addSubmodelElementWithPathInTransaction(ctx, tx, "sm", "container", element)
+			require.NoError(t, err)
+			require.Equal(t, test.expectedPath, createdPath)
+			require.NoError(t, tx.Rollback())
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
 
 func TestDeleteSubmodelElementByPathFailureRollsBack(t *testing.T) {
@@ -1028,6 +1048,33 @@ func TestUpdateSubmodelElementValueOnlyModelTypeLookupFails(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestValuePatchLocksSubmodelBeforeVisibility(t *testing.T) {
+	previous := history.ActiveConfig()
+	history.Configure(history.Config{EvidenceEnabled: true})
+	t.Cleanup(func() { history.Configure(previous) })
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	const id = "urn:example:submodel:patch"
+	deny := false
+	update := grammar.LogicalExpression{Boolean: &deny}
+	ctx := auth.WithQueryFilter(contextWithABACDisabled(t), &auth.QueryFilter{
+		Formula: &update, FormulasByRight: map[grammar.RightsEnum]grammar.LogicalExpression{grammar.RightsEnumUPDATE: update},
+	})
+	mock.ExpectBegin()
+	mock.ExpectExec(`SELECT pg_advisory_xact_lock`).WithArgs(history.TableSubmodel+":"+id, int64(0)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(`SELECT "id" FROM "submodel".*FOR UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(42))
+	mock.ExpectQuery(`SELECT "id" FROM "submodel".*FALSE`).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectRollback()
+	repository := &SubmodelDatabase{db: db}
+	err = repository.UpdateSubmodelValueOnly(ctx, id, map[string]json.RawMessage{})
+	require.Truef(t, common.IsErrDenied(err), "expected a policy denial: %v", err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestUpdateSubmodelValueOnlyPropagatesElementError(t *testing.T) {
 	t.Parallel()
 
@@ -1065,7 +1112,7 @@ func TestUpdateSubmodelElementValueOnlyRollsBackWhenHistoryAppendFails(t *testin
 		WillReturnRows(sqlmock.NewRows([]string{"id", "parent_sme_id", "id_short", "model_type", "idshort_path", "position", "value_type"}).
 			AddRow(202, nil, "property", types.ModelTypeProperty, "property", 0, types.DataTypeDefXSDString))
 	mock.ExpectExec(`UPDATE "property_element"`).
-		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), "updated", sqlmock.AnyArg(), int64(202)).
+		WithArgs(nil, nil, "updated", int64(202)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	expectSubmodelHistoryAppendWithReadFailure(mock, errors.New("history read failed"))
 	mock.ExpectRollback()
@@ -1161,84 +1208,6 @@ func TestFileAttachmentExistsReturnsMethodNotAllowedWhenElementIsNotFile(t *test
 	require.False(t, exists)
 	require.True(t, common.IsErrMethodNotAllowed(err))
 	require.Contains(t, err.Error(), "SMREPO-FILEATTEXISTS-NOTFILE")
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-func TestUploadFileAttachmentSubmodelLookupFails(t *testing.T) {
-	t.Parallel()
-
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	defer func() {
-		_ = db.Close()
-	}()
-
-	tmp, err := os.CreateTemp(t.TempDir(), "upload-*.txt")
-	require.NoError(t, err)
-	_, err = tmp.WriteString("payload")
-	require.NoError(t, err)
-	require.NoError(t, tmp.Close())
-	//nolint:gosec // test file creation
-	uploadFile, err := os.Open(tmp.Name())
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, uploadFile.Close())
-	}()
-
-	sut := &SubmodelDatabase{db: db}
-
-	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT .*FROM .*submodel`).WillReturnError(errors.New("lookup failed"))
-	mock.ExpectRollback()
-
-	err = sut.UploadFileAttachment("sm", "file", uploadFile, "file.txt")
-	require.Error(t, err)
-	//nolint:gosec // test file creation
-	_, statErr := os.Stat(tmp.Name())
-	require.NoError(t, statErr)
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-func TestDownloadFileAttachmentSubmodelLookupFails(t *testing.T) {
-	t.Parallel()
-
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	defer func() {
-		_ = db.Close()
-	}()
-
-	sut := &SubmodelDatabase{db: db}
-
-	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT .*FROM .*submodel`).WillReturnError(errors.New("lookup failed"))
-	mock.ExpectRollback()
-
-	content, contentType, fileName, err := sut.DownloadFileAttachment("sm", "file")
-	require.Error(t, err)
-	require.Nil(t, content)
-	require.Empty(t, contentType)
-	require.Empty(t, fileName)
-	require.NoError(t, mock.ExpectationsWereMet())
-}
-
-func TestDeleteFileAttachmentSubmodelLookupFails(t *testing.T) {
-	t.Parallel()
-
-	db, mock, err := sqlmock.New()
-	require.NoError(t, err)
-	defer func() {
-		_ = db.Close()
-	}()
-
-	sut := &SubmodelDatabase{db: db}
-
-	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT .*FROM .*submodel`).WillReturnError(errors.New("lookup failed"))
-	mock.ExpectRollback()
-
-	err = sut.DeleteFileAttachment("sm", "file")
-	require.Error(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

@@ -46,6 +46,7 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
 	submodelpath "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/path"
+	submodelqueries "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/queries"
 	persistenceutils "github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/persistence/utils"
 )
 
@@ -193,6 +194,40 @@ func getSubmodelElementByPathWithScope(ctx context.Context, db DBQueryer, submod
 	return rootElement, nil
 }
 
+// readCollectionParentID resolves the parent using the request's root policy.
+// An element page may also be reached through an independent grant on its subtree.
+func readCollectionParentID(ctx context.Context, db DBQueryer, submodelID string, allowElementGrant bool) (int, error) {
+	enforce, err := auth.ShouldEnforceFormula(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if !enforce {
+		return persistenceutils.GetSubmodelDatabaseIDFromQueryer(db, submodelID)
+	}
+	collector, err := grammar.NewResolvedFieldPathCollectorForRoot(grammar.CollectorRootSM)
+	if err != nil {
+		return 0, err
+	}
+	parent := submodelqueries.SelectVisibleSubmodelDataset(submodelID)
+	visible, err := auth.AddFormulaQueryFromContext(ctx, parent, collector)
+	if err != nil {
+		return 0, err
+	}
+	if allowElementGrant {
+		id := goqu.I("submodel.id")
+		if grant, ok := auth.GrantedSubmodelElementExists(ctx, id); ok {
+			visible = parent.Where(goqu.Or(id.In(visible), grant))
+		}
+	}
+	query, args, err := visible.Prepared(true).ToSQL()
+	if err != nil {
+		return 0, err
+	}
+	var id int
+	err = db.QueryRowContext(ctx, query, args...).Scan(&id)
+	return id, err
+}
+
 // GetSubmodelElementPathsBySubmodelID returns submodel element paths directly from persisted idshort_path values.
 func GetSubmodelElementPathsBySubmodelID(ctx context.Context, db DBQueryer, submodelID string, level string) ([]string, error) {
 	if submodelID == "" {
@@ -202,7 +237,7 @@ func GetSubmodelElementPathsBySubmodelID(ctx context.Context, db DBQueryer, subm
 		return nil, common.NewErrBadRequest("SMREPO-GETSMEPATHS-BADLEVEL level must be one of '', 'core', or 'deep'")
 	}
 
-	submodelDatabaseID, submodelIDErr := persistenceutils.GetSubmodelDatabaseIDFromQueryer(db, submodelID)
+	submodelDatabaseID, submodelIDErr := readCollectionParentID(ctx, db, submodelID, false)
 	if submodelIDErr != nil {
 		if errors.Is(submodelIDErr, sql.ErrNoRows) {
 			return nil, common.NewErrNotFound(submodelID)
@@ -286,16 +321,17 @@ func GetSubmodelElementPathsPageBySubmodelID(ctx context.Context, db DBQueryer, 
 	if limit != nil {
 		pageLimit = *limit
 	}
-	if pageLimit == 0 {
-		return []string{}, "", nil
-	}
 
-	submodelDatabaseID, submodelIDErr := persistenceutils.GetSubmodelDatabaseIDFromQueryer(db, submodelID)
+	submodelDatabaseID, submodelIDErr := readCollectionParentID(ctx, db, submodelID, true)
 	if submodelIDErr != nil {
 		if errors.Is(submodelIDErr, sql.ErrNoRows) {
 			return nil, "", common.NewErrNotFound(submodelID)
 		}
 		return nil, "", common.NewInternalServerError("SMREPO-GETSMEPATHSPAGE-GETSMDATABASEID " + submodelIDErr.Error())
+	}
+
+	if pageLimit == 0 {
+		return []string{}, "", nil
 	}
 
 	dialect := goqu.Dialect("postgres")
@@ -324,7 +360,7 @@ func GetSubmodelElementPathsPageBySubmodelID(ctx context.Context, db DBQueryer, 
 			return nil, "", common.NewInternalServerError("SMREPO-GETSMEPATHSPAGE-ABACFORMULA " + addFormulaErr.Error())
 		}
 	}
-	query, rowFilterErr := addSMEVisibleTreeQueryForLevel(ctx, query, int64(submodelDatabaseID), level)
+	query, rowFilterErr := addPagedPathVisibility(ctx, dialect, query, level)
 	if rowFilterErr != nil {
 		return nil, "", common.NewInternalServerError("SMREPO-GETSMEPATHSPAGE-ABACFILTER " + rowFilterErr.Error())
 	}
@@ -648,7 +684,7 @@ func GetSubmodelElementReferencesBySubmodelID(ctx context.Context, db DBQueryer,
 		*limit = int(common.DefaultPageLimit(ctx))
 	}
 
-	submodelDatabaseID, submodelIDErr := persistenceutils.GetSubmodelDatabaseIDFromQueryer(db, submodelID)
+	submodelDatabaseID, submodelIDErr := readCollectionParentID(ctx, db, submodelID, true)
 	if submodelIDErr != nil {
 		if errors.Is(submodelIDErr, sql.ErrNoRows) {
 			return nil, "", common.NewErrNotFound(submodelID)
@@ -1067,17 +1103,13 @@ func buildSMEMaskRuntime(ctx context.Context, collector *grammar.ResolvedFieldPa
 				continue
 			}
 			suffix := fragmentSuffix(fragment)
-			switch suffix {
-			case "idShort":
+			switch {
+			case suffix == "idShort":
 				idShortFragments[fragment] = struct{}{}
-			case "semanticId":
+			case suffix == "semanticId" || strings.HasPrefix(suffix, "semanticId."):
 				semanticFragments[fragment] = struct{}{}
-			case "value", "valueType", "language":
+			case auth.IsSMEValueField(suffix):
 				valueFragments[fragment] = struct{}{}
-			default:
-				if strings.HasPrefix(suffix, "semanticId.") {
-					semanticFragments[fragment] = struct{}{}
-				}
 			}
 		}
 	}
@@ -1162,6 +1194,10 @@ func addSMERowFilterQueries(ctx context.Context, query *goqu.SelectDataset) (*go
 }
 
 func addSMERowFilterQueriesForAlias(ctx context.Context, query *goqu.SelectDataset, alias string) (*goqu.SelectDataset, error) {
+	query, err := auth.AddSMECollectionCoverageFromContext(ctx, query, alias)
+	if err != nil {
+		return nil, err
+	}
 	filterCtx, fragments, err := normalizeSMERowFilters(ctx)
 	if err != nil || len(fragments) == 0 {
 		return query, err
@@ -1219,7 +1255,11 @@ func addSMEVisibleSubtreeQueryForLevel(
 	level string,
 ) (*goqu.SelectDataset, error) {
 	if level == "core" {
-		return addSMERowFilterQueries(ctx, query)
+		query, err := addSMERowFilterQueries(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		return constrainPathDescent(ctx, query, "sme", targetPath, containerValueFragments(ctx))
 	}
 	return addSMEVisibleSubtreeQuery(ctx, query, submodelDatabaseID, targetPath)
 }
@@ -1230,8 +1270,13 @@ func addSMEVisibleTreeQueryFromPath(
 	submodelDatabaseID int64,
 	targetPath string,
 ) (*goqu.SelectDataset, error) {
+	query, err := auth.AddSMECollectionCoverageFromContext(ctx, query, "sme")
+	if err != nil {
+		return nil, err
+	}
 	filterCtx, fragments, err := normalizeSMERowFilters(ctx)
-	if err != nil || len(fragments) == 0 {
+	valueFragments := containerValueFragments(ctx)
+	if err != nil || (len(fragments) == 0 && len(valueFragments) == 0) {
 		return query, err
 	}
 
@@ -1274,11 +1319,67 @@ func addSMEVisibleTreeQueryFromPath(
 		return nil, err
 	}
 
+	childQuery, err = constrainPathDescent(ctx, childQuery, childAlias, "", valueFragments)
+	if err != nil {
+		return nil, err
+	}
+
 	visibleTree := rootQuery.UnionAll(childQuery)
 	visibleIDs := dialect.From(goqu.T(visibleCTE)).Select(goqu.I(visibleIDCol))
 	return query.
 		WithRecursive(visibleCTE+"("+visibleIDCol+")", visibleTree).
 		Where(goqu.I("sme.id").In(visibleIDs)), nil
+}
+
+func containerValueFragments(ctx context.Context) []grammar.FragmentStringPattern {
+	filter := auth.GetQueryFilter(ctx)
+	if filter == nil {
+		return nil
+	}
+	fragments := make(map[grammar.FragmentStringPattern]struct{})
+	for fragment := range filter.Filters {
+		if (isSMEStructuralFragment(fragment) || strings.HasPrefix(string(fragment), "$sme#")) && auth.IsSMEValueField(fragmentSuffix(fragment)) {
+			fragments[fragment] = struct{}{}
+		}
+	}
+	return sortedFragments(fragments)
+}
+
+func constrainPathDescent(ctx context.Context, query *goqu.SelectDataset, childAlias, targetPath string, fragments []grammar.FragmentStringPattern) (*goqu.SelectDataset, error) {
+	if len(fragments) == 0 {
+		return query, nil
+	}
+	const alias = "path_container"
+	parent := goqu.T(alias)
+	visibleParent := goqu.Dialect("postgres").From(goqu.T("submodel_element").As(alias)).Select(goqu.L("1")).
+		Where(parent.Col("id").Eq(goqu.I(childAlias + ".parent_sme_id")))
+	visibleParent, err := filterExpandableContainer(ctx, visibleParent, alias, fragments)
+	if err != nil {
+		return nil, err
+	}
+	if targetPath != "" {
+		return query.Where(goqu.Or(goqu.I(childAlias+".idshort_path").Eq(targetPath), goqu.Exists(visibleParent))), nil
+	}
+	return query.Where(goqu.Exists(visibleParent)), nil
+}
+
+func filterExpandableContainer(ctx context.Context, query *goqu.SelectDataset, alias string, fragments []grammar.FragmentStringPattern) (*goqu.SelectDataset, error) {
+	if len(fragments) == 0 {
+		return query, nil
+	}
+	collector, err := grammar.NewResolvedFieldPathCollectorForSMERow(alias)
+	if err != nil {
+		return nil, err
+	}
+	conditions, err := auth.AddFilterQueriesFromContext(ctx, goqu.Dialect("postgres").Select(), fragments, collector)
+	if err != nil {
+		return nil, err
+	}
+	if conditions.GetClauses().Where() == nil {
+		return query, nil
+	}
+	nonContainer := goqu.I(alias+".model_type").NotIn(types.ModelTypeSubmodelElementCollection, types.ModelTypeSubmodelElementList)
+	return query.Where(goqu.Or(nonContainer, conditions.GetClauses().Where())), nil
 }
 
 func addSMEPathAncestorVisibilityQuery(
@@ -1434,8 +1535,67 @@ func listMemberIDShortVisibility(dialect goqu.DialectWrapper, dataAlias string, 
 	return goqu.Or(goqu.L("NOT ?", goqu.Exists(parent)), mask)
 }
 
-func buildMaskedSMEValuePayloadExpr(rawValueAlias string) exp.Expression {
-	return goqu.L("(COALESCE(?::jsonb, '{}'::jsonb) - 'value')", goqu.I(rawValueAlias))
+func buildMaskedSMEValuePayloadExpr(rawValue exp.IdentifierExpression) exp.Expression {
+	return goqu.L("(COALESCE(?::jsonb, '{}'::jsonb) - 'value')", rawValue)
+}
+
+type smeReadMasks struct {
+	runtime                  *auth.SharedFragmentMaskRuntime
+	idShort, semantic, value exp.Expression
+}
+
+func buildSMEReadMasks(ctx context.Context, dialect goqu.DialectWrapper, alias, prefix, semanticStep string) (smeReadMasks, error) {
+	var masks smeReadMasks
+	collector, err := grammar.NewResolvedFieldPathCollectorForSMERow("sme")
+	if err != nil {
+		return masks, common.NewInternalServerError(prefix + "-BADCOLLECTOR " + err.Error())
+	}
+	runtime, groups, err := buildSMEMaskRuntime(ctx, collector)
+	if err != nil {
+		return masks, common.NewInternalServerError(prefix + "-MASKRUNTIME " + err.Error())
+	}
+	masks.runtime = runtime
+	masks.idShort, err = buildSharedMaskVisibilityExpr(alias, runtime, groups.idShort)
+	if err != nil {
+		return masks, common.NewInternalServerError(prefix + "-IDSHORTMASK " + err.Error())
+	}
+	masks.idShort = listMemberIDShortVisibility(dialect, alias, masks.idShort)
+	masks.semantic, err = buildSharedMaskVisibilityExpr(alias, runtime, groups.semantic)
+	if err != nil {
+		return masks, common.NewInternalServerError(prefix + semanticStep + " " + err.Error())
+	}
+	masks.value, err = buildSharedMaskVisibilityExpr(alias, runtime, groups.value)
+	if err != nil {
+		return masks, common.NewInternalServerError(prefix + "-VALUEMASK " + err.Error())
+	}
+	return masks, nil
+}
+
+func (m smeReadMasks) projections(dataAlias string) []any {
+	table := goqu.T(dataAlias)
+	rawValue := table.Col("raw_value_payload")
+	return []any{
+		table.Col("c_id"),
+		table.Col("c_parent_sme_id"),
+		table.Col("c_root_sme_id"),
+		goqu.Case().When(m.idShort, table.Col("c_id_short")).Else(nil),
+		table.Col("c_idshort_path"),
+		table.Col("c_category"),
+		table.Col("c_model_type"),
+		table.Col("c_position"),
+		table.Col("raw_embedded_data_specification_payload"),
+		table.Col("raw_supplemental_semantic_ids_payload"),
+		table.Col("raw_extensions_payload"),
+		table.Col("raw_displayname_payload"),
+		table.Col("raw_description_payload"),
+		goqu.Case().When(m.value, rawValue).Else(buildMaskedSMEValuePayloadExpr(rawValue)),
+		table.Col("raw_semantic_id_referred_payload"),
+		table.Col("raw_supplemental_semantic_ids_referred_payload"),
+		table.Col("raw_qualifiers_payload"),
+		goqu.Case().When(m.semantic, table.Col("raw_semantic_payload")).Else(nil),
+		goqu.Case().When(m.semantic, goqu.L("TRUE")).Else(goqu.L("FALSE")),
+		goqu.Case().When(m.value, goqu.L("TRUE")).Else(goqu.L("FALSE")),
+	}
 }
 
 // smeRowScope selects which rows a path read loads besides the element itself.
@@ -1481,33 +1641,8 @@ func smeRowScopeCondition(dialect goqu.DialectWrapper, submodelDatabaseID int64,
 	}
 }
 
-func readSubmodelElementRowsByPath(ctx context.Context, db DBQueryer, submodelDatabaseID int64, idShortOrPath string, scope smeRowScope, includeBlobValue bool) ([]loadedSMERow, error) {
-	dialect := goqu.Dialect("postgres")
-	rowCollector, collectorErr := grammar.NewResolvedFieldPathCollectorForSMERow("sme")
-	if collectorErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMEBYPATH-BADCOLLECTOR " + collectorErr.Error())
-	}
-	maskRuntime, maskGroups, maskRuntimeErr := buildSMEMaskRuntime(ctx, rowCollector)
-	if maskRuntimeErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMEBYPATH-MASKRUNTIME " + maskRuntimeErr.Error())
-	}
-
-	const dataAlias = "sme_path_data"
-	idShortVisibleExpr, idShortVisibleErr := buildSharedMaskVisibilityExpr(dataAlias, maskRuntime, maskGroups.idShort)
-	if idShortVisibleErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMEBYPATH-IDSHORTMASK " + idShortVisibleErr.Error())
-	}
-	idShortVisibleExpr = listMemberIDShortVisibility(dialect, dataAlias, idShortVisibleExpr)
-	semanticVisibleExpr, semanticVisibleErr := buildSharedMaskVisibilityExpr(dataAlias, maskRuntime, maskGroups.semantic)
-	if semanticVisibleErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMEBYPATH-SEMMASK " + semanticVisibleErr.Error())
-	}
-	valueVisibleExpr, valueVisibleErr := buildSharedMaskVisibilityExpr(dataAlias, maskRuntime, maskGroups.value)
-	if valueVisibleErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMEBYPATH-VALUEMASK " + valueVisibleErr.Error())
-	}
-	valueExpr := getSMEValueExpressionForRead(dialect, includeBlobValue)
-	innerQuery := dialect.
+func buildSMERowQuery(dialect goqu.DialectWrapper, valueExpr exp.Aliaseable, maskRuntime *auth.SharedFragmentMaskRuntime) *goqu.SelectDataset {
+	return dialect.
 		From(goqu.T("submodel_element").As("sme")).
 		LeftJoin(
 			goqu.T("submodel_element_payload").As("sme_p"),
@@ -1537,6 +1672,17 @@ func readSubmodelElementRowsByPath(ctx context.Context, db DBQueryer, submodelDa
 			goqu.L("COALESCE(sme_p.qualifiers_payload, '[]'::jsonb)").As("raw_qualifiers_payload"),
 			goqu.L("COALESCE(sme_sem_payload.parent_reference_payload, '{}'::jsonb)").As("raw_semantic_payload"),
 		}, maskRuntime.Projections()...)...)
+}
+
+func readSubmodelElementRowsByPath(ctx context.Context, db DBQueryer, submodelDatabaseID int64, idShortOrPath string, scope smeRowScope, includeBlobValue bool) ([]loadedSMERow, error) {
+	dialect := goqu.Dialect("postgres")
+	const dataAlias = "sme_path_data"
+	masks, err := buildSMEReadMasks(ctx, dialect, dataAlias, "SMREPO-GETSMEBYPATH", "-SEMMASK")
+	if err != nil {
+		return nil, err
+	}
+	valueExpr := getSMEValueExpressionForRead(dialect, includeBlobValue)
+	innerQuery := buildSMERowQuery(dialect, valueExpr, masks.runtime)
 
 	innerQuery = innerQuery.Where(
 		goqu.I("sme.submodel_id").Eq(submodelDatabaseID),
@@ -1553,29 +1699,7 @@ func readSubmodelElementRowsByPath(ctx context.Context, db DBQueryer, submodelDa
 		return nil, common.NewInternalServerError("SMREPO-GETSMEBYPATH-ROWFILTER " + rowFilterErr.Error())
 	}
 
-	query := dialect.From(innerQuery.As(dataAlias)).
-		Select(
-			goqu.I(dataAlias+".c_id"),
-			goqu.I(dataAlias+".c_parent_sme_id"),
-			goqu.I(dataAlias+".c_root_sme_id"),
-			goqu.Case().When(idShortVisibleExpr, goqu.I(dataAlias+".c_id_short")).Else(nil),
-			goqu.I(dataAlias+".c_idshort_path"),
-			goqu.I(dataAlias+".c_category"),
-			goqu.I(dataAlias+".c_model_type"),
-			goqu.I(dataAlias+".c_position"),
-			goqu.I(dataAlias+".raw_embedded_data_specification_payload"),
-			goqu.I(dataAlias+".raw_supplemental_semantic_ids_payload"),
-			goqu.I(dataAlias+".raw_extensions_payload"),
-			goqu.I(dataAlias+".raw_displayname_payload"),
-			goqu.I(dataAlias+".raw_description_payload"),
-			goqu.Case().When(valueVisibleExpr, goqu.I(dataAlias+".raw_value_payload")).Else(buildMaskedSMEValuePayloadExpr(dataAlias+".raw_value_payload")),
-			goqu.I(dataAlias+".raw_semantic_id_referred_payload"),
-			goqu.I(dataAlias+".raw_supplemental_semantic_ids_referred_payload"),
-			goqu.I(dataAlias+".raw_qualifiers_payload"),
-			goqu.Case().When(semanticVisibleExpr, goqu.I(dataAlias+".raw_semantic_payload")).Else(nil),
-			goqu.Case().When(semanticVisibleExpr, goqu.L("TRUE")).Else(goqu.L("FALSE")),
-			goqu.Case().When(valueVisibleExpr, goqu.L("TRUE")).Else(goqu.L("FALSE")),
-		).
+	query := dialect.From(innerQuery.As(dataAlias)).Select(masks.projections(dataAlias)...).
 		Order(goqu.I(dataAlias+".c_idshort_path").Asc(), goqu.I(dataAlias+".c_position").Asc())
 
 	sqlQuery, args, toSQLErr := query.Prepared(true).ToSQL()
@@ -1592,28 +1716,10 @@ func readSubmodelElementRowsByRootIDs(ctx context.Context, db DBQueryer, submode
 	}
 
 	dialect := goqu.Dialect("postgres")
-	collector, collectorErr := grammar.NewResolvedFieldPathCollectorForSMERow("sme")
-	if collectorErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMES-BATCHREAD-BADCOLLECTOR " + collectorErr.Error())
-	}
-	maskRuntime, maskGroups, maskRuntimeErr := buildSMEMaskRuntime(ctx, collector)
-	if maskRuntimeErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMES-BATCHREAD-MASKRUNTIME " + maskRuntimeErr.Error())
-	}
-
 	const dataAlias = "sme_batch_data"
-	idShortVisibleExpr, idShortVisibleErr := buildSharedMaskVisibilityExpr(dataAlias, maskRuntime, maskGroups.idShort)
-	if idShortVisibleErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMES-BATCHREAD-IDSHORTMASK " + idShortVisibleErr.Error())
-	}
-	idShortVisibleExpr = listMemberIDShortVisibility(dialect, dataAlias, idShortVisibleExpr)
-	semanticVisibleExpr, semanticVisibleErr := buildSharedMaskVisibilityExpr(dataAlias, maskRuntime, maskGroups.semantic)
-	if semanticVisibleErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMES-BATCHREAD-SEMMASK " + semanticVisibleErr.Error())
-	}
-	valueVisibleExpr, valueVisibleErr := buildSharedMaskVisibilityExpr(dataAlias, maskRuntime, maskGroups.value)
-	if valueVisibleErr != nil {
-		return nil, common.NewInternalServerError("SMREPO-GETSMES-BATCHREAD-VALUEMASK " + valueVisibleErr.Error())
+	masks, err := buildSMEReadMasks(ctx, dialect, dataAlias, "SMREPO-GETSMES-BATCHREAD", "-SEMMASK")
+	if err != nil {
+		return nil, err
 	}
 	rootIDExpression := goqu.L("COALESCE(?, ?)", goqu.I("sme.root_sme_id"), goqu.I("sme.id"))
 	rootOrderExpr := common.PostgreSQLBigIntArrayPosition(rootIDs, rootIDExpression)
@@ -1630,39 +1736,8 @@ func readSubmodelElementRowsByRootIDs(ctx context.Context, db DBQueryer, submode
 	}
 
 	valueExpr := getSMEValueExpressionForRead(dialect, includeBlobValue)
-	innerQuery := dialect.
-		From(goqu.T("submodel_element").As("sme")).
-		LeftJoin(
-			goqu.T("submodel_element_payload").As("sme_p"),
-			goqu.On(goqu.I("sme.id").Eq(goqu.I("sme_p.submodel_element_id"))),
-		).
-		LeftJoin(
-			goqu.T("submodel_element_semantic_id_reference_payload").As("sme_sem_payload"),
-			goqu.On(goqu.I("sme_sem_payload.reference_id").Eq(goqu.I("sme.id"))),
-		).
-		Select(append([]interface{}{
-			goqu.I("sme.id").As("c_id"),
-			goqu.I("sme.parent_sme_id").As("c_parent_sme_id"),
-			goqu.I("sme.root_sme_id").As("c_root_sme_id"),
-			goqu.I("sme.id_short").As("c_id_short"),
-			goqu.I("sme.idshort_path").As("c_idshort_path"),
-			goqu.I("sme.category").As("c_category"),
-			goqu.I("sme.model_type").As("c_model_type"),
-			goqu.COALESCE(goqu.I("sme.position"), 0).As("c_position"),
-			goqu.L("COALESCE(sme_p.embedded_data_specification_payload, '[]'::jsonb)").As("raw_embedded_data_specification_payload"),
-			goqu.L("COALESCE(sme_p.supplemental_semantic_ids_payload, '[]'::jsonb)").As("raw_supplemental_semantic_ids_payload"),
-			goqu.L("COALESCE(sme_p.extensions_payload, '[]'::jsonb)").As("raw_extensions_payload"),
-			goqu.L("COALESCE(sme_p.displayname_payload, '[]'::jsonb)").As("raw_displayname_payload"),
-			goqu.L("COALESCE(sme_p.description_payload, '[]'::jsonb)").As("raw_description_payload"),
-			valueExpr.As("raw_value_payload"),
-			goqu.L("'[]'::jsonb").As("raw_semantic_id_referred_payload"),
-			goqu.L("'[]'::jsonb").As("raw_supplemental_semantic_ids_referred_payload"),
-			goqu.L("COALESCE(sme_p.qualifiers_payload, '[]'::jsonb)").As("raw_qualifiers_payload"),
-			goqu.L("COALESCE(sme_sem_payload.parent_reference_payload, '{}'::jsonb)").As("raw_semantic_payload"),
-			goqu.COALESCE(goqu.I("sme.root_sme_id"), goqu.I("sme.id")).As("sort_root_id"),
-			rootOrderExpr.As("sort_root_order"),
-			goqu.I("sme.id").As("sort_id"),
-		}, maskRuntime.Projections()...)...).
+	innerQuery := buildSMERowQuery(dialect, valueExpr, masks.runtime).
+		SelectAppend(rootOrderExpr.As("sort_root_order"), goqu.I("sme.id").As("sort_id")).
 		Where(
 			goqu.I("sme.submodel_id").Eq(submodelDatabaseID),
 			rootFilter,
@@ -1672,29 +1747,7 @@ func readSubmodelElementRowsByRootIDs(ctx context.Context, db DBQueryer, submode
 		return nil, common.NewInternalServerError("SMREPO-GETSMES-BATCHREAD-ROWFILTER " + rowFilterErr.Error())
 	}
 
-	query := dialect.From(innerQuery.As(dataAlias)).
-		Select(
-			goqu.I(dataAlias+".c_id"),
-			goqu.I(dataAlias+".c_parent_sme_id"),
-			goqu.I(dataAlias+".c_root_sme_id"),
-			goqu.Case().When(idShortVisibleExpr, goqu.I(dataAlias+".c_id_short")).Else(nil),
-			goqu.I(dataAlias+".c_idshort_path"),
-			goqu.I(dataAlias+".c_category"),
-			goqu.I(dataAlias+".c_model_type"),
-			goqu.I(dataAlias+".c_position"),
-			goqu.I(dataAlias+".raw_embedded_data_specification_payload"),
-			goqu.I(dataAlias+".raw_supplemental_semantic_ids_payload"),
-			goqu.I(dataAlias+".raw_extensions_payload"),
-			goqu.I(dataAlias+".raw_displayname_payload"),
-			goqu.I(dataAlias+".raw_description_payload"),
-			goqu.Case().When(valueVisibleExpr, goqu.I(dataAlias+".raw_value_payload")).Else(buildMaskedSMEValuePayloadExpr(dataAlias+".raw_value_payload")),
-			goqu.I(dataAlias+".raw_semantic_id_referred_payload"),
-			goqu.I(dataAlias+".raw_supplemental_semantic_ids_referred_payload"),
-			goqu.I(dataAlias+".raw_qualifiers_payload"),
-			goqu.Case().When(semanticVisibleExpr, goqu.I(dataAlias+".raw_semantic_payload")).Else(nil),
-			goqu.Case().When(semanticVisibleExpr, goqu.L("TRUE")).Else(goqu.L("FALSE")),
-			goqu.Case().When(valueVisibleExpr, goqu.L("TRUE")).Else(goqu.L("FALSE")),
-		).
+	query := dialect.From(innerQuery.As(dataAlias)).Select(masks.projections(dataAlias)...).
 		Order(
 			goqu.I(dataAlias+".sort_root_order").Asc(),
 			goqu.I(dataAlias+".c_position").Asc(),
@@ -2040,6 +2093,34 @@ func buildSubmodelElementForestFromRows(ctx context.Context, db DBQueryer, parse
 	return result, nil
 }
 
+func buildLoadedSubmodelElementNode(item loadedSMERow, errorCodePrefix string) (*loadedSMENode, bool, error) {
+	if !item.row.DbID.Valid {
+		return nil, false, common.NewInternalServerError(errorCodePrefix + "-NODBID Missing database id for submodel element")
+	}
+	element, _, err := builders.BuildSubmodelElement(item.row)
+	if err != nil {
+		return nil, false, common.NewInternalServerError(errorCodePrefix + "-BUILDELEM " + err.Error())
+	}
+	semanticID, err := common.ParseReferenceJSON(item.semanticPayload)
+	if err != nil {
+		return nil, false, err
+	}
+	if semanticID != nil {
+		element.SetSemanticID(semanticID)
+	}
+	qualifiers, err := common.ParseQualifiersJSON(item.qualifiers)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(qualifiers) > 0 {
+		element.SetQualifiers(qualifiers)
+	}
+	return &loadedSMENode{
+		id: item.row.DbID.Int64, parentID: item.row.ParentID, path: item.row.IDShortPath,
+		position: item.row.Position, element: element, valueVisible: item.valueVisible,
+	}, item.semanticVisible && semanticID == nil, nil
+}
+
 func buildLoadedSubmodelElementNodes(ctx context.Context, db DBQueryer, parsedRows []loadedSMERow, errorCodePrefix string) (map[int64]*loadedSMENode, map[int64][]*loadedSMENode, []*loadedSMENode, error) {
 	nodes := make(map[int64]*loadedSMENode, len(parsedRows))
 	children := make(map[int64][]*loadedSMENode, len(parsedRows))
@@ -2049,42 +2130,18 @@ func buildLoadedSubmodelElementNodes(ctx context.Context, db DBQueryer, parsedRo
 	missingSemanticReferenceSet := make(map[int64]struct{}, len(parsedRows))
 
 	for _, item := range parsedRows {
-		if !item.row.DbID.Valid {
-			return nil, nil, nil, common.NewInternalServerError(errorCodePrefix + "-NODBID Missing database id for submodel element")
+		n, needsSemanticKeys, err := buildLoadedSubmodelElementNode(item, errorCodePrefix)
+		if err != nil {
+			return nil, nil, nil, err
 		}
-
-		element, _, buildErr := builders.BuildSubmodelElement(item.row)
-		if buildErr != nil {
-			return nil, nil, nil, common.NewInternalServerError(errorCodePrefix + "-BUILDELEM " + buildErr.Error())
-		}
-
-		if semanticID, parseSemanticErr := common.ParseReferenceJSON(item.semanticPayload); parseSemanticErr != nil {
-			return nil, nil, nil, parseSemanticErr
-		} else if semanticID != nil {
-			element.SetSemanticID(semanticID)
-		} else if item.semanticVisible {
-			if _, exists := missingSemanticReferenceSet[item.row.DbID.Int64]; !exists {
-				missingSemanticReferenceSet[item.row.DbID.Int64] = struct{}{}
-				missingSemanticReferenceIDs = append(missingSemanticReferenceIDs, item.row.DbID.Int64)
+		if needsSemanticKeys {
+			if _, seen := missingSemanticReferenceSet[n.id]; !seen {
+				missingSemanticReferenceSet[n.id] = struct{}{}
+				missingSemanticReferenceIDs = append(missingSemanticReferenceIDs, n.id)
 			}
 		}
-
-		if qualifiers, parseQualifiersErr := common.ParseQualifiersJSON(item.qualifiers); parseQualifiersErr != nil {
-			return nil, nil, nil, parseQualifiersErr
-		} else if len(qualifiers) > 0 {
-			element.SetQualifiers(qualifiers)
-		}
-
-		n := &loadedSMENode{
-			id:           item.row.DbID.Int64,
-			parentID:     item.row.ParentID,
-			path:         item.row.IDShortPath,
-			position:     item.row.Position,
-			element:      element,
-			valueVisible: item.valueVisible,
-		}
 		nodes[n.id] = n
-		elementsByID[n.id] = element
+		elementsByID[n.id] = n.element
 	}
 
 	if len(missingSemanticReferenceIDs) > 0 {

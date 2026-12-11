@@ -1,0 +1,252 @@
+[
+  {
+    "idShort": "Bool",
+    "valueType": "xs:boolean",
+    "value": "true"
+  },
+  {
+    "idShort": "Integer",
+    "valueType": "xs:int",
+    "value": "42"
+  },
+  {
+    "idShort": "Neg",
+    "valueType": "xs:int",
+    "value": "-12"
+  },
+  {
+    "idShort": "Long",
+    "valueType": "xs:long",
+    "value": "9007199254740993"
+  },
+  {
+    "idShort": "Number",
+    "valueType": "xs:decimal",
+    "value": "12.75"
+  },
+  {
+    "idShort": "Scale",
+    "valueType": "xs:decimal",
+    "value": "12.5000"
+  },
+  {
+    "idShort": "Small",
+    "valueType": "xs:byte",
+    "value": "127"
+  },
+  {
+    "idShort": "Ushort",
+    "valueType": "xs:unsignedShort",
+    "value": "65535"
+  },
+  {
+    "idShort": "Float",
+    "valueType": "xs:float",
+    "value": "1.5"
+  },
+  {
+    "idShort": "Double",
+    "valueType": "xs:double",
+    "value": "1.25"
+  },
+  {
+    "idShort": "Blank",
+    "valueType": "xs:string",
+    "value": ""
+  },
+  {
+    "idShort": "None",
+    "valueType": "xs:string",
+    "value": null
+  },
+  {
+    "idShort": "Date",
+    "valueType": "xs:date",
+    "value": "2024-02-29"
+  },
+  {
+    "idShort": "DateTime",
+    "valueType": "xs:dateTime",
+    "value": "2026-03-01T22:44:55+02:00"
+  },
+  {
+    "idShort": "Time",
+    "valueType": "xs:time",
+    "value": "09:10:11Z"
+  },
+  {
+    "idShort": "URI",
+    "valueType": "xs:anyURI",
+    "value": "https://example.test/a"
+  },
+  {
+    "idShort": "Digits",
+    "valueType": "xs:string",
+    "value": "0052"
+  },
+  {
+    "idShort": "Base64",
+    "valueType": "xs:base64Binary",
+    "value": "YWJj"
+  },
+  {
+    "idShort": "Duration",
+    "valueType": "xs:duration",
+    "value": "P1DT2H"
+  },
+  {
+    "idShort": "Gday",
+    "valueType": "xs:gDay",
+    "value": "---05"
+  },
+  {
+    "idShort": "Gmonth",
+    "valueType": "xs:gMonth",
+    "value": "--12"
+  },
+  {
+    "idShort": "Gmonthday",
+    "valueType": "xs:gMonthDay",
+    "value": "--02-29"
+  },
+  {
+    "idShort": "Gyear",
+    "valueType": "xs:gYear",
+    "value": "2024"
+  },
+  {
+    "idShort": "Gyearmonth",
+    "valueType": "xs:gYearMonth",
+    "value": "2024-02"
+  },
+  {
+    "idShort": "Hex",
+    "valueType": "xs:hexBinary",
+    "value": "00ABFE"
+  },
+  {
+    "idShort": "Arbitrary",
+    "valueType": "xs:integer",
+    "value": "1234567890123456789012345"
+  },
+  {
+    "idShort": "Negative",
+    "valueType": "xs:negativeInteger",
+    "value": "-100"
+  },
+  {
+    "idShort": "Nonneg",
+    "valueType": "xs:nonNegativeInteger",
+    "value": "0"
+  },
+  {
+    "idShort": "Nonpos",
+    "valueType": "xs:nonPositiveInteger",
+    "value": "-1"
+  },
+  {
+    "idShort": "Positive",
+    "valueType": "xs:positiveInteger",
+    "value": "1"
+  },
+  {
+    "idShort": "Short",
+    "valueType": "xs:short",
+    "value": "-32768"
+  },
+  {
+    "idShort": "Ubyte",
+    "valueType": "xs:unsignedByte",
+    "value": "255"
+  },
+  {
+    "idShort": "Uint",
+    "valueType": "xs:unsignedInt",
+    "value": "4294967295"
+  },
+  {
+    "idShort": "Ulong",
+    "valueType": "xs:unsignedLong",
+    "value": "18446744073709551615"
+  },
+  {
+    "idShort": "Plus",
+    "valueType": "xs:int",
+    "value": "+00012"
+  },
+  {
+    "idShort": "Exponent",
+    "valueType": "xs:double",
+    "value": "1e-8"
+  },
+  {
+    "idShort": "Slope",
+    "valueType": "xs:double",
+    "value": "-1.0E-12"
+  },
+  {
+    "idShort": "Max",
+    "valueType": "xs:long",
+    "value": "9223372036854775807"
+  },
+  {
+    "idShort": "Big",
+    "valueType": "xs:integer",
+    "value": "1234567890123456789012345678901234567890"
+  },
+  {
+    "idShort": "Inf",
+    "valueType": "xs:double",
+    "value": "INF"
+  },
+  {
+    "idShort": "Ninf",
+    "valueType": "xs:double",
+    "value": "-INF"
+  },
+  {
+    "idShort": "Nan",
+    "valueType": "xs:float",
+    "value": "NaN"
+  },
+  {
+    "idShort": "TrueNum",
+    "valueType": "xs:boolean",
+    "value": "1"
+  },
+  {
+    "idShort": "FalseNum",
+    "valueType": "xs:boolean",
+    "value": "0"
+  },
+  {
+    "idShort": "Zero",
+    "valueType": "xs:decimal",
+    "value": "-0.00"
+  },
+  {
+    "idShort": "BeforeEpoch",
+    "valueType": "xs:dateTime",
+    "value": "1969-12-31T23:59:58.999999Z"
+  },
+  {
+    "idShort": "Fraction",
+    "valueType": "xs:time",
+    "value": "12:01:02.345678Z"
+  },
+  {
+    "idShort": "Zoned",
+    "valueType": "xs:dateTime",
+    "value": "2026-03-29T04:05:06.123456+05:30"
+  },
+  {
+    "idShort": "EmptyNum",
+    "valueType": "xs:int",
+    "value": null
+  },
+  {
+    "idShort": "IntTwin",
+    "valueType": "xs:short",
+    "value": "42"
+  }
+]

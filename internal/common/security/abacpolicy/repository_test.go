@@ -938,3 +938,85 @@ func nullableRowTime(value *time.Time) any {
 	}
 	return *value
 }
+
+func TestRevisionCacheOrdersPublicationAndExpires(t *testing.T) {
+	t.Parallel()
+	r := &Repository{checkRevision: true}
+	now := time.Now()
+	old := &cachedPolicy{model: &auth.AccessModel{}, checked: now.Add(-2 * policyMaxAge), versionID: 1}
+	r.publishSnapshot(old)
+	if r.ActiveAccessModel() != nil {
+		t.Fatal("expired model served")
+	}
+	updated := &cachedPolicy{model: &auth.AccessModel{}, checked: now, versionID: 2}
+	r.publishSnapshot(updated)
+	r.publishSnapshot(old)
+	if r.ActiveAccessModel() != updated.model {
+		t.Fatal("an older observation displaced the current model")
+	}
+	r.clearActiveModel()
+	r.publishSnapshot(updated)
+	if r.ActiveAccessModel() != nil {
+		t.Fatal("late publication restored an invalidated model")
+	}
+	legacy := &Repository{}
+	legacy.publishSnapshot(old)
+	if legacy.ActiveAccessModel() != old.model {
+		t.Fatal("legacy file-age behavior changed")
+	}
+}
+
+func TestVerifyScopedPolicyRevision(t *testing.T) {
+	t.Parallel()
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	r, err := NewRepository(db, "shared", chi.NewRouter(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.checkRevision = true
+	const revisionQuery = `SELECT "version_id" FROM "abac_policy_versions"`
+	expectRevision := func(id int64) {
+		mock.ExpectQuery(revisionQuery).WithArgs("shared", StatusActive).
+			WillReturnRows(sqlmock.NewRows([]string{"version_id"}).AddRow(id))
+	}
+	active := testPolicyVersion(9, StatusActive, testMaterializedPolicy(t))
+	active.ServiceScope = "shared"
+	expectLoad := func() {
+		mock.ExpectBegin()
+		mock.ExpectQuery(`FROM "abac_policy_versions".*"service_scope" = 'shared'`).WillReturnRows(policyVersionRows(active))
+		mock.ExpectQuery(`FROM "abac_policy_rules".*"version_id" = 9`).WillReturnRows(policyRuleRows())
+		mock.ExpectCommit()
+	}
+	expectRevision(9)
+	expectLoad()
+	expectRevision(9)
+	r.verifyRevision(t.Context())
+	model := r.ActiveAccessModel()
+	if model == nil || model.PolicyID() != active.PolicyID {
+		t.Fatal("new scoped revision failed to load")
+	}
+	expectRevision(9)
+	r.verifyRevision(t.Context())
+	if r.ActiveAccessModel() != model {
+		t.Fatal("unchanged policy was rebuilt")
+	}
+	mock.ExpectQuery(revisionQuery).WithArgs("shared", StatusActive).WillReturnError(errors.New("database unavailable"))
+	r.verifyRevision(t.Context())
+	if r.ActiveAccessModel() != nil {
+		t.Fatal("a failed revision check retained the cached decision")
+	}
+	expectRevision(9)
+	expectLoad()
+	expectRevision(10)
+	r.verifyRevision(t.Context())
+	if r.ActiveAccessModel() != nil {
+		t.Fatal("a revision superseded during materialization was published")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}

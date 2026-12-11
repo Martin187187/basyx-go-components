@@ -64,6 +64,9 @@ func DefaultErrorHandler(w http.ResponseWriter, _ *http.Request, err error, resu
 	if common.IsErrPayloadTooLarge(err) {
 		status = http.StatusRequestEntityTooLarge
 		info = "PayloadTooLarge"
+	} else if common.IsErrDenied(err) {
+		status = http.StatusForbidden
+		info = "Denied"
 	} else if common.IsErrServiceUnavailable(err) {
 		status = http.StatusServiceUnavailable
 		info = "ServiceUnavailable"

@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/eclipse-basyx/basyx-go-components/internal/common"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
 )
 
@@ -232,4 +233,22 @@ func ValidateRelation(objectType string, relation string) error {
 		}
 	}
 	return fmt.Errorf("REBAC-VALIDATERELATION-UNSUPPORTED relation %q cannot be granted on %s", relation, objectType)
+}
+
+// AdministratorKeys normalizes the existing configured administrators to their stored, issuer-scoped identities.
+func AdministratorKeys(entries []string) ([]string, error) {
+	keys := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		admin, err := common.ParseReBACAdministrator(entry)
+		if err != nil {
+			return nil, err
+		}
+		if admin.Group != "" {
+			keys = append(keys, GroupKey(admin.Issuer, admin.Group))
+		} else {
+			keys = append(keys, UserKey(admin.Issuer, admin.Subject))
+		}
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys), nil
 }

@@ -87,6 +87,7 @@ const (
 // request's policy snapshot.
 type CompiledGrantAlternative struct {
 	ruleID    string
+	rights    []grammar.RightsEnum
 	formula   grammar.LogicalExpression
 	filters   FragmentFilters
 	coverages []semanticObjectCoverage
@@ -156,12 +157,13 @@ func (v SemanticAccessView) Resource() SemanticResourceKind {
 // AuthorizationSession pins the model, claims, globals, and simplification
 // settings used for every authorization view in one request.
 type AuthorizationSession struct {
-	model       *AccessModel
-	claims      Claims
-	globals     GlobalAttributes
-	options     grammar.SimplifyOptions
-	policyID    string
-	outerAccess SemanticAccessView
+	model               *AccessModel
+	claims              Claims
+	globals             GlobalAttributes
+	options             grammar.SimplifyOptions
+	policyID            string
+	outerAccess         SemanticAccessView
+	omitResponseFilters bool
 }
 
 func newAuthorizationSession(
@@ -207,28 +209,35 @@ func (s *AuthorizationSession) PolicyID() string {
 }
 
 func (s *AuthorizationSession) evaluate(method string, requestPath string) AuthorizationEvaluation {
+	return s.evaluateRoute(method, requestPath, requestPath)
+}
+
+func (s *AuthorizationSession) evaluateRoute(method, policyPath, routePath string) AuthorizationEvaluation {
+	return s.evaluateRequestRoute(method, policyPath, routePath, false)
+}
+
+func (s *AuthorizationSession) evaluateRequestRoute(method, policyPath, routePath string, indexed bool) AuthorizationEvaluation {
 	if s == nil || s.model == nil {
 		return AuthorizationEvaluation{Reason: DecisionNoMatch}
 	}
 	return s.model.AuthorizeWithFilterWithOptions(EvalInput{
-		Method:    method,
-		Path:      requestPath,
-		RoutePath: requestPath,
-		Claims:    s.claims,
-		Globals:   s.globals,
+		Method: method, Path: policyPath, RoutePath: routePath, indexIdentifierRules: indexed,
+		Claims: s.claims, Globals: s.globals, omitResponseFilters: s.omitResponseFilters,
 	}, s.options)
 }
 
-func (s *AuthorizationSession) evaluateRight(right grammar.RightsEnum, requestPath string) AuthorizationEvaluation {
+func (s *AuthorizationSession) evaluateShellRight(right grammar.RightsEnum, requestPath string) AuthorizationEvaluation {
 	if s == nil || s.model == nil {
 		return AuthorizationEvaluation{Reason: DecisionNoMatch}
 	}
 	return s.model.AuthorizeWithFilterWithOptions(EvalInput{
-		Path:      requestPath,
-		RoutePath: requestPath,
-		Claims:    s.claims,
-		Globals:   s.globals,
-		rights:    []grammar.RightsEnum{right},
+		Path:                requestPath,
+		RoutePath:           requestPath,
+		Claims:              s.claims,
+		Globals:             s.globals,
+		rights:              []grammar.RightsEnum{right},
+		formulaResource:     SemanticResourceAAS,
+		omitResponseFilters: s.omitResponseFilters,
 	}, s.options)
 }
 
@@ -255,33 +264,26 @@ func (s *AuthorizationSession) semanticReadView(
 	resource SemanticResourceKind,
 	outerResource SemanticResourceKind,
 ) SemanticAccessView {
-	resolver := func(attribute grammar.AttributeValue) any {
-		return resolveAttributeValue(attribute, s.claims, s.globals)
+	evaluation := ruleEvaluation{
+		resolve: func(attribute grammar.AttributeValue) any {
+			return resolveAttributeValue(attribute, s.claims, s.globals)
+		},
+		options:     s.options,
+		omitFilters: s.omitResponseFilters,
 	}
 	var alternatives []CompiledGrantAlternative
 	for _, compiledRule := range s.model.semanticReadRules[resource] {
 		rule := s.model.rules[compiledRule.ruleIndex]
-		if rule.acl.ACCESS == grammar.ACLACCESSDISABLED ||
-			!ruleAllowsRight(rule.acl.RIGHTS, grammar.RightsEnumREAD) ||
-			!attributesSatisfiedAll(rule.attrs, s.claims) ||
-			rule.lexpr == nil {
+		if rule.lexpr == nil || !rule.eligible([]grammar.RightsEnum{grammar.RightsEnumREAD}, s.claims) {
 			continue
 		}
-		formula, decision := rule.lexpr.SimplifyForBackendFilterWithOptions(resolver, s.options)
-		if decision == grammar.SimplifyFalse || decision == grammar.SimplifyIndeterminate {
-			continue
-		}
-		filters := simplifyRuleFragmentFilters(rule.filterList, resolver, s.options)
 		coverages := semanticCoveragesForOuter(compiledRule.coverages, outerResource)
 		if len(coverages) == 0 {
 			continue
 		}
-		alternatives = append(alternatives, CompiledGrantAlternative{
-			ruleID:    rule.id,
-			formula:   formula,
-			filters:   filters,
-			coverages: coverages,
-		})
+		if grant, allowed := evaluation.grant(rule, rule.lexpr, coverages); allowed {
+			alternatives = append(alternatives, grant)
+		}
 	}
 	if len(alternatives) == 0 {
 		return SemanticAccessView{resource: resource, decision: AccessViewDenied}
@@ -430,6 +432,10 @@ func semanticSubmodelRouteCoverage(
 }
 
 func parseSemanticSubmodelRoute(route string, basePath string) (semanticRouteScope, bool) {
+	return parseMountedSemanticSubmodelRoute(joinBasePath(basePath, route), basePath)
+}
+
+func parseMountedSemanticSubmodelRoute(route string, basePath string) (semanticRouteScope, bool) {
 	normalized, mounted := semanticRouteWithinBasePath(route, basePath)
 	if !mounted {
 		return semanticRouteScope{}, false
@@ -454,8 +460,8 @@ func parseSemanticSubmodelRoute(route string, basePath string) (semanticRouteSco
 }
 
 func semanticRouteWithinBasePath(route string, basePath string) (string, bool) {
-	mountedRoute := normalize(joinBasePath(basePath, route))
-	base := normalize(common.NormalizeBasePath(basePath))
+	mountedRoute := normalizeRoutePath(route)
+	base := normalizeRoutePath(common.NormalizeBasePath(basePath))
 	if base == "/" {
 		return mountedRoute, true
 	}
@@ -597,27 +603,27 @@ func semanticRouteCoversResource(scope semanticRouteScope, resource SemanticReso
 	}
 }
 
+// decodeSemanticIdentifierSegment accepts "*", "**" or an identifier the API
+// accepts, exactly as written. Any other spelling grants no coverage.
 func decodeSemanticIdentifierSegment(segment string) (string, bool, bool) {
-	segment = strings.TrimSpace(segment)
 	if segment == "*" || segment == "**" {
 		return "", true, true
 	}
-	if segment == "" || strings.HasPrefix(segment, "$") || strings.ContainsAny(segment, "*{}") {
-		return "", false, false
-	}
-	decoded, err := common.DecodeString(segment)
+	decoded, err := common.DecodeAPIIdentifier(segment)
 	if err != nil || strings.TrimSpace(decoded) == "" {
 		return "", false, false
 	}
 	return decoded, false, true
 }
 
+// semanticElementPathSegment accepts "*", "**" or an idShortPath that
+// addresses exactly one element, exactly as written. Any other spelling grants
+// no coverage.
 func semanticElementPathSegment(segment string) (string, bool, bool) {
-	segment = strings.TrimSpace(segment)
 	if segment == "*" || segment == "**" {
 		return "", true, true
 	}
-	if segment == "" || strings.HasPrefix(segment, "$") || strings.ContainsAny(segment, "*{}") {
+	if !common.IsConcreteIDShortPath(segment) {
 		return "", false, false
 	}
 	return segment, false, true
@@ -627,7 +633,11 @@ func simplifyRuleFragmentFilters(
 	filters []grammar.AccessPermissionRuleFILTER,
 	resolver grammar.AttributeResolver,
 	options grammar.SimplifyOptions,
+	omit bool,
 ) FragmentFilters {
+	if omit {
+		return nil
+	}
 	result := make(FragmentFilters)
 	for _, filter := range filters {
 		if filter.FRAGMENT == nil || filter.CONDITION == nil {
@@ -1066,34 +1076,13 @@ func cloneGrammarValue(value *grammar.Value) *grammar.Value {
 	}
 	clone := *value
 	clone.Attribute = cloneImmutableValue(value.Attribute)
-	if value.Field != nil {
-		field := *value.Field
-		clone.Field = &field
-	}
-	if value.Boolean != nil {
-		boolean := *value.Boolean
-		clone.Boolean = &boolean
-	}
-	if value.DateTimeVal != nil {
-		dateTime := *value.DateTimeVal
-		clone.DateTimeVal = &dateTime
-	}
-	if value.HexVal != nil {
-		hex := *value.HexVal
-		clone.HexVal = &hex
-	}
-	if value.NumVal != nil {
-		number := *value.NumVal
-		clone.NumVal = &number
-	}
-	if value.StrVal != nil {
-		str := *value.StrVal
-		clone.StrVal = &str
-	}
-	if value.TimeVal != nil {
-		timeValue := *value.TimeVal
-		clone.TimeVal = &timeValue
-	}
+	clone.Field = clonePointer(value.Field)
+	clone.Boolean = clonePointer(value.Boolean)
+	clone.DateTimeVal = clonePointer(value.DateTimeVal)
+	clone.HexVal = clonePointer(value.HexVal)
+	clone.NumVal = clonePointer(value.NumVal)
+	clone.StrVal = clonePointer(value.StrVal)
+	clone.TimeVal = clonePointer(value.TimeVal)
 	clone.BoolCast = cloneGrammarValue(value.BoolCast)
 	clone.DateTimeCast = cloneGrammarValue(value.DateTimeCast)
 	clone.DayOfMonth = cloneGrammarValue(value.DayOfMonth)
@@ -1105,6 +1094,14 @@ func cloneGrammarValue(value *grammar.Value) *grammar.Value {
 	clone.TimeCast = cloneGrammarValue(value.TimeCast)
 	clone.Year = cloneGrammarValue(value.Year)
 	return &clone
+}
+
+func clonePointer[T any](value *T) *T {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
 }
 
 func cloneClaims(claims Claims) Claims {
@@ -1177,6 +1174,7 @@ func cloneGrantAlternatives(alternatives []CompiledGrantAlternative) []CompiledG
 		}
 		cloned = append(cloned, CompiledGrantAlternative{
 			ruleID:    strings.TrimSpace(alternative.ruleID),
+			rights:    append([]grammar.RightsEnum(nil), alternative.rights...),
 			formula:   *queryFilter.Formula,
 			filters:   queryFilter.Filters,
 			coverages: cloneSemanticObjectCoverages(alternative.coverages),

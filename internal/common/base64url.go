@@ -85,3 +85,21 @@ func DecodeString(encoded string) (string, error) {
 	}
 	return string(bytes), nil
 }
+
+// MatchesResourcePath checks the addressed identifier without changing the route used to match policy.
+// Both strict base64url spellings accepted by DecodeAPIIdentifier can address the same resource.
+func MatchesResourcePath(path, prefix, identifier, suffix string) bool {
+	if identifier == "" {
+		return false
+	}
+	token, found := strings.CutPrefix(path, prefix)
+	if !found {
+		return false
+	}
+	token, found = strings.CutSuffix(token, suffix)
+	if !found {
+		return false
+	}
+	padded := base64.URLEncoding.EncodeToString([]byte(identifier))
+	return token == padded || token == strings.TrimRight(padded, "=")
+}

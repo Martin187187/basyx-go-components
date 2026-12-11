@@ -40,11 +40,12 @@ import (
 
 // Service implements the Event Feed API's read, write, and retention logic.
 type Service struct {
-	repo   *Repository
-	cfg    Config
-	build  *Builder
-	now    func() time.Time
-	logger *slog.Logger
+	repo     *Repository
+	retained RetainedReader
+	cfg      Config
+	build    *Builder
+	now      func() time.Time
+	logger   *slog.Logger
 }
 
 // NewService creates a Service backed by repo and configured with cfg.
@@ -108,8 +109,10 @@ func (s *Service) WriteTx(ctx context.Context, tx *sql.Tx, event FeedEvent) erro
 //   - FeedResponse: Page of authorized records and a continuation cursor when more remain.
 //   - error: Query validation, authorization, or persistence error; otherwise nil.
 func (s *Service) Read(ctx context.Context, query FeedQuery) (FeedResponse, error) {
-	var err error
-	query, err = resolveCursorQuery(query)
+	if s.retained != nil {
+		return s.readRetained(ctx, query)
+	}
+	query, err := resolveCursorQuery(query)
 	if err != nil {
 		return FeedResponse{}, err
 	}
@@ -130,22 +133,26 @@ func (s *Service) Read(ctx context.Context, query FeedQuery) (FeedResponse, erro
 	if err != nil {
 		return FeedResponse{}, err
 	}
-	sort.Slice(events, func(i, j int) bool {
-		if events[i].Time.Equal(events[j].Time) {
-			return events[i].PublishSeq < events[j].PublishSeq
-		}
-		return events[i].Time.Before(events[j].Time)
-	})
-	records, err := toRecords(events, query.Presentation)
-	if err != nil {
-		return FeedResponse{}, err
-	}
 	var cursor string
 	if hasMore {
 		cursor, err = encodeQueryCursor(resumeSeq, query)
 		if err != nil {
 			return FeedResponse{}, err
 		}
+	}
+	return s.renderPage(events, query.Presentation, cursor)
+}
+
+func (s *Service) renderPage(events []FeedEvent, presentation Presentation, cursor string) (FeedResponse, error) {
+	sort.Slice(events, func(i, j int) bool {
+		if events[i].Time.Equal(events[j].Time) {
+			return events[i].PublishSeq < events[j].PublishSeq
+		}
+		return events[i].Time.Before(events[j].Time)
+	})
+	records, err := toRecords(events, presentation)
+	if err != nil {
+		return FeedResponse{}, err
 	}
 	updated := s.now()
 	if len(events) > 0 {

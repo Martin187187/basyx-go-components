@@ -31,10 +31,12 @@ import (
 	"context"
 	"embed"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 
+	"github.com/eclipse-basyx/basyx-go-components/internal/aasregistry"
 	registryapiinternal "github.com/eclipse-basyx/basyx-go-components/internal/aasregistry/api"
 	registrydb "github.com/eclipse-basyx/basyx-go-components/internal/aasregistry/persistence"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
@@ -44,8 +46,11 @@ import (
 	commonmodel "github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/abacpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/protectedservice"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/telemetry"
 	"github.com/eclipse-basyx/basyx-go-components/internal/digitaltwinregistry"
+	"github.com/eclipse-basyx/basyx-go-components/internal/discoveryservice"
 	discoveryapiinternal "github.com/eclipse-basyx/basyx-go-components/internal/discoveryservice/api"
 	discoverydb "github.com/eclipse-basyx/basyx-go-components/internal/discoveryservice/persistence"
 	registryapi "github.com/eclipse-basyx/basyx-go-components/pkg/aasregistryapi"
@@ -87,12 +92,35 @@ func runServer(ctx context.Context, configPath string) error {
 		Immutability:         cfg.History.Immutability,
 		AuditIdentityMode:    cfg.History.AuditIdentityMode,
 	})
+	commonmodel.SetSupportsSingularSupplementalSemanticId(cfg.General.SupportsSingularSupplementalSemanticId)
+	applyServiceDefaults(cfg)
+	descriptionCtrl := openapi.NewDescriptionAPIAPIController(digitaltwinregistry.NewDescriptionService())
+	if cfg.PolicyEnforcementEnabled {
+		if cfg.General.EnableCustomMiddlewareHeaderInjection {
+			return fmt.Errorf("DTR-ENFORCEMENT-CLAIMS header-injected policy claims require qualification")
+		}
+		return protectedservice.Run(ctx, cfg, "digitaltwinregistryservice", "DTR", "DigitalTwinRegistryService", func(routes protectedservice.Routes) (func(), error) {
+			routes.MountVerification(cfg, 0)
+			description := descriptionCtrl.Routes()["GetDescription"]
+			if err := routes.MountDescription(description.Method, description.Pattern, description.HandlerFunc); err != nil {
+				return nil, err
+			}
+			return routes.WithWriter(cfg, "digitaltwinregistryservice", func(writer *dbpolicy.Writer) error {
+				if err := discoveryservice.MountProtectedDTR(cfg, routes, writer, digitaltwinregistry.CreatedAfterFromContext, digitaltwinregistry.CreatedAfterMiddleware); err != nil {
+					return err
+				}
+				if err := aasregistry.MountProtectedBulk(ctx, cfg, routes, writer, true); err != nil {
+					return err
+				}
+				return aasregistry.MountProtectedDTR(cfg, routes, writer, func(service *registryapiinternal.AssetAdministrationShellRegistryAPIAPIService) registryapi.AssetAdministrationShellRegistryAPIAPIServicer {
+					return digitaltwinregistry.NewCustomRegistryService(service, nil)
+				}, digitaltwinregistry.ProtectedCreatedAfterMiddleware)
+			})
+		})
+	}
 	if err = history.ConfigureEvidence(ctx, cfg.History.Evidence); err != nil {
 		return err
 	}
-	commonmodel.SetSupportsSingularSupplementalSemanticId(cfg.General.SupportsSingularSupplementalSemanticId)
-
-	applyServiceDefaults(cfg)
 
 	r := chi.NewRouter()
 
@@ -110,7 +138,7 @@ func runServer(ctx context.Context, configPath string) error {
 	// === Database ===
 	slog.InfoContext(ctx, "connecting to PostgreSQL")
 
-	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg.Postgres, "digitaltwinregistryservice", common.CURRENT_DATABASE_VERSION)
+	pools, err := common.OpenPostgresPoolsWithSchemaValidation(ctx, cfg, "digitaltwinregistryservice", common.CURRENT_DATABASE_VERSION)
 	if err != nil {
 		slog.ErrorContext(ctx, "database connection failed", "error.code", "DTR-DB-CONNECT", "error", err)
 		return err
@@ -143,10 +171,7 @@ func runServer(ctx context.Context, configPath string) error {
 		registryapiinternal.NewAssetAdministrationShellRegistryAPIAPIService(*registryDatabase),
 		discoveryBaseSvc,
 	)
-	discoverySvc := digitaltwinregistry.NewCustomDiscoveryService(
-		discoveryBaseSvc,
-		registryDatabase,
-	)
+	discoverySvc := digitaltwinregistry.NewCustomDiscoveryService(discoveryBaseSvc)
 
 	registryCtrl := registryapi.NewAssetAdministrationShellRegistryAPIAPIController(registrySvc, cfg.Server.ContextPath)
 	bulkManager, err := asyncjob.NewPostgresManager(ctx, sharedDB, "DTR-BULK", 0)
@@ -157,8 +182,6 @@ func runServer(ctx context.Context, configPath string) error {
 	bulkSvc := registryapiinternal.NewBulkService(registrySvc, bulkManager)
 	bulkHandler := registryapiinternal.NewBulkHTTPHandler(bulkSvc)
 	discoveryCtrl := openapi.NewAssetAdministrationShellBasicDiscoveryAPIAPIController(discoverySvc)
-	descriptionSvc := digitaltwinregistry.NewDescriptionService()
-	descriptionCtrl := openapi.NewDescriptionAPIAPIController(descriptionSvc)
 
 	apiRouter := chi.NewRouter()
 	conditionalGuard := common.NewConditionalGuard(cfg)

@@ -52,6 +52,7 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/pagination"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 )
 
 // ConceptDescriptionBackend is the struct that implements the persistence layer for the Concept Description Repository API service.
@@ -60,32 +61,8 @@ type ConceptDescriptionBackend struct {
 	db               *sql.DB
 	readerDB         *sql.DB
 	verificationMode model.VerificationMode
-}
-
-// NewConceptDescriptionBackend creates a new instance of ConceptDescriptionBackend with the given database connection parameters.
-// It establishes a connection to the database and returns an error if the connection fails.
-//
-// Parameters:
-// - connectionString: The connection string for the PostgreSQL database.
-// - maxOpenConnections: The maximum number of open connections to the database.
-// - maxIdleConnections: The maximum number of idle connections in the connection pool.
-// - connMaxLifetimeMinutes: The maximum lifetime of a connection in minutes.
-// - strictVerification: The semantic verification mode: off, permissive, or strict.
-//
-// Returns:
-// - A pointer to a ConceptDescriptionBackend instance if the connection is successful.
-// - An error if the connection fails or if there is an issue with the database configuration.
-func NewConceptDescriptionBackend(dsn string, maxOpenConnections int32, maxIdleConnections int, connMaxLifetimeMinutes int, strictVerification string) (*ConceptDescriptionBackend, error) {
-	db, err := common.NewDatabaseConnectionWithConfig(dsn, common.PostgresConfig{
-		MaxOpenConnections:     int(maxOpenConnections),
-		MaxIdleConnections:     maxIdleConnections,
-		ConnMaxLifetimeMinutes: connMaxLifetimeMinutes,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return NewConceptDescriptionBackendFromDB(db, strictVerification)
+	protectedReader  *dbpolicy.Reader
+	protectedWriter  *dbpolicy.Writer
 }
 
 // NewConceptDescriptionBackendFromDB creates a new backend instance from an existing DB pool.
@@ -123,12 +100,17 @@ func NewConceptDescriptionBackendFromPools(writer *sql.DB, reader *sql.DB, stric
 // every verification mode and the whole concept description when strict
 // verification is enabled.
 func (b *ConceptDescriptionBackend) verifyConceptDescription(cd types.IConceptDescription, errorScope string) error {
+	return ValidateConceptDescriptionForWrite(cd, b.verificationMode, errorScope)
+}
+
+// ValidateConceptDescriptionForWrite applies the repository checks to a Concept Description.
+func ValidateConceptDescriptionForWrite(cd types.IConceptDescription, mode model.VerificationMode, errorScope string) error {
 	if err := common.ValidateOptionalIDShort(errorScope, "Concept Description in the request body", cd.IDShort()); err != nil {
 		return err
 	}
 	errorPrefix := errorScope + "-VERIFY"
 	return model.ValidateWithMode(
-		b.verificationMode,
+		mode,
 		errorPrefix,
 		func(collector func(*verification.VerificationError) bool) {
 			verification.VerifyConceptDescription(cd, collector)
@@ -453,6 +435,9 @@ func (b *ConceptDescriptionBackend) CreateConceptDescription(ctx context.Context
 	if err = b.verifyConceptDescription(cd, "CDREPO-CRTCD"); err != nil {
 		return err
 	}
+	if b.protectedWriter != nil {
+		return b.createProtectedConcept(ctx, cd)
+	}
 	tx, cleanup, err := common.StartTransaction(b.db)
 	if err != nil {
 		return common.NewInternalServerError("CDREPO-CRTCD-STARTTX " + err.Error())
@@ -572,6 +557,19 @@ func (b *ConceptDescriptionBackend) GetConceptDescriptions(ctx context.Context, 
 	return conceptDescriptions, nextCursor, nil
 }
 
+// SetProtectedReader connects this repository to its signed database operations.
+func (b *ConceptDescriptionBackend) SetProtectedReader(reader *dbpolicy.Reader) {
+	b.protectedReader = reader
+}
+
+// UsesProtectedReader indicates whether the repository uses the scoped payload login.
+func (b *ConceptDescriptionBackend) UsesProtectedReader() bool { return b.protectedReader != nil }
+
+// GetProtectedIdentifierPage reads the selected IDs and their authorized continuation.
+func (b *ConceptDescriptionBackend) GetProtectedIdentifierPage(ctx context.Context, limit int32, cursor string, query grammar.Query) ([]string, string, error) {
+	return b.protectedReader.ReadIdentifiers(ctx, b.db, auth.ConceptDescriptionQueryPattern, query, limit, strings.TrimSpace(cursor))
+}
+
 // GetConceptDescriptionIdentifiers retrieves a paginated list of concept description identifiers with the ABAC filters from ctx.
 func (b *ConceptDescriptionBackend) GetConceptDescriptionIdentifiers(ctx context.Context, limit uint, cursor *string) ([]string, string, error) {
 	if limit == 0 {
@@ -633,21 +631,17 @@ func buildConceptDescriptionPageQuery(
 		Order(goqu.I("id").Asc()).
 		Limit(peekLimit)
 
+	if cursor != nil {
+		var err error
+		query, err = auth.ApplyReadableCursor(ctx, query, goqu.I("concept_description.id"), strings.TrimSpace(*cursor), collector)
+		if err != nil {
+			return "", nil, common.NewInternalServerError("CDREPO-LIST-CURSOR " + err.Error())
+		}
+	}
 	if idShort != nil && strings.TrimSpace(*idShort) != "" {
 		query = query.Where(goqu.Ex{"id_short": strings.TrimSpace(*idShort)})
 	}
 	query = applyConceptDescriptionTimeFilter(query, createdFrom, updatedFrom)
-
-	if cursor != nil && strings.TrimSpace(*cursor) != "" {
-		trimmedCursor := strings.TrimSpace(*cursor)
-		cursorExists := dialect.
-			From(goqu.T("concept_description").As("cursor_cd")).
-			Select(goqu.L("1")).
-			Where(goqu.I("cursor_cd.id").Eq(trimmedCursor))
-		query = query.
-			Where(goqu.Exists(cursorExists)).
-			Where(goqu.C("id").Gte(trimmedCursor))
-	}
 
 	query, referenceErr := auth.AddReferenceSelectorQuery(ctx, query, auth.SemanticResourceCD)
 	if referenceErr != nil {
@@ -689,6 +683,9 @@ func applyConceptDescriptionTimeFilter(query *goqu.SelectDataset, createdFrom ti
 
 // GetConceptDescriptionByID retrieves a concept description by its identifier.
 func (b *ConceptDescriptionBackend) GetConceptDescriptionByID(ctx context.Context, id string) (types.IConceptDescription, error) {
+	if b.protectedReader != nil {
+		return b.readProtectedConcept(ctx, id)
+	}
 	collector, collectorErr := grammar.NewResolvedFieldPathCollectorForRoot(grammar.CollectorRootCD)
 	if collectorErr != nil {
 		return nil, common.NewInternalServerError("CDREPO-GCDBYID-BADCOLLECTOR " + collectorErr.Error())
@@ -742,11 +739,15 @@ func (b *ConceptDescriptionBackend) GetConceptDescriptionByID(ctx context.Contex
 	}
 	applyConceptDescriptionIDShortMask(jsonable, idShortValue)
 
+	return observedConcept(ctx, id, jsonable, revision)
+}
+
+func observedConcept(ctx context.Context, id string, jsonable map[string]any, revision int64) (types.IConceptDescription, error) {
 	cd, err := jsonization.ConceptDescriptionFromJsonable(jsonable)
 	if err != nil {
 		return nil, common.NewInternalServerError("CDREPO-GCDBYID-FROMJSON " + err.Error())
 	}
-	conditional.ObserveRevision(ctx, target, revision)
+	conditional.ObserveRevision(ctx, conditional.Ref(conditional.KindConceptDescription, id), revision)
 
 	return cd, nil
 }
@@ -755,6 +756,9 @@ func (b *ConceptDescriptionBackend) GetConceptDescriptionByID(ctx context.Contex
 func (b *ConceptDescriptionBackend) PutConceptDescription(ctx context.Context, id string, cd types.IConceptDescription) (bool, error) {
 	if err := b.validateConceptDescriptionPut(id, cd); err != nil {
 		return false, err
+	}
+	if b.protectedWriter != nil {
+		return b.putProtectedConcept(ctx, cd)
 	}
 	isUpdate := false
 	err := common.ExecuteInTransaction(b.db, "CDREPO-PUTCD-STARTTX", "CDREPO-PUTCD-COMMIT", func(tx *sql.Tx) error {
@@ -879,6 +883,12 @@ func (b *ConceptDescriptionBackend) ensureWrittenConceptDescriptionVisibleInTx(c
 
 // DeleteConceptDescription removes a concept description by its identifier.
 func (b *ConceptDescriptionBackend) DeleteConceptDescription(ctx context.Context, id string) (err error) {
+	if b.protectedWriter != nil {
+		if history.MutationRecordingEnabled() {
+			return common.NewInternalServerError("CDREPO-PROTECTEDDELETE-RECORDING a transactional recorder is required")
+		}
+		return b.protectedWriter.DeleteResource(ctx, dbpolicy.ConceptCollection, id)
+	}
 	tx, cleanup, err := common.StartTransaction(b.db)
 	if err != nil {
 		return common.NewInternalServerError("CDREPO-DELCD-STARTTX " + err.Error())

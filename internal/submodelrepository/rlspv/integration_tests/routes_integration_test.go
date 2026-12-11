@@ -26,10 +26,14 @@
 package integration_tests
 
 import (
+	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"testing"
 
+	"github.com/doug-martin/goqu/v9"
+	"github.com/eclipse-basyx/basyx-go-components/internal/submodelrepository/rlspv"
 	"github.com/stretchr/testify/require"
 )
 
@@ -89,4 +93,77 @@ func TestSubmodelElementRoutes(t *testing.T) {
 			require.Equal(t, http.StatusMethodNotAllowed, response.StatusCode)
 		})
 	}
+}
+
+func TestElementLimitAppliesPerReturnedTree(t *testing.T) {
+	f := newFixture(t)
+	seedReadModel(t, f.admin, "urn:rlspv:batch:one", 510)
+	seedReadModel(t, f.admin, "urn:rlspv:batch:two", 510)
+	seedReadModel(t, f.admin, "urn:rlspv:batch:empty", 0)
+
+	status, body := f.get(t, "alice", "/submodels")
+	require.Equal(t, http.StatusOK, status, body)
+	var page struct {
+		Result []rlspv.Submodel
+	}
+	require.NoError(t, json.Unmarshal([]byte(body), &page))
+	elementCounts := make(map[string]int, len(page.Result))
+	for _, item := range page.Result {
+		require.NotNil(t, item.Elements)
+		elementCounts[item.ID] = len(item.Elements)
+	}
+	for _, id := range []string{"urn:rlspv:batch:one", "urn:rlspv:batch:two"} {
+		require.Contains(t, elementCounts, id)
+		require.Equal(t, 510, elementCounts[id])
+	}
+	require.Contains(t, elementCounts, "urn:rlspv:batch:empty")
+	require.Zero(t, elementCounts["urn:rlspv:batch:empty"])
+
+	const wideID = "urn:rlspv:batch:wide"
+	seedReadModel(t, f.admin, wideID, 1001)
+	path := "/submodels/" + base64.RawURLEncoding.EncodeToString([]byte(wideID))
+	status, body = f.get(t, "alice", path+"/submodel-elements/Property1001")
+	require.Equal(t, http.StatusOK, status, body)
+	require.JSONEq(t, `{"modelType":"Property","idShort":"Property1001","valueType":"xs:double","value":"75"}`, body)
+	status, _ = f.get(t, "alice", path+"/submodel-elements/Property1002")
+	require.Equal(t, http.StatusNotFound, status)
+	status, _ = f.get(t, "alice", path)
+	require.Equal(t, http.StatusRequestEntityTooLarge, status)
+	status, _ = f.get(t, "alice", "/submodels")
+	require.Equal(t, http.StatusRequestEntityTooLarge, status)
+}
+
+func seedReadModel(t *testing.T, db *sql.DB, id string, count int) {
+	t.Helper()
+	pg := goqu.Dialect("postgres")
+	var submodelID int64
+	readInsertResult(t, db, pg.Insert("submodel").Rows(goqu.Record{"submodel_identifier": id}).
+		Returning("id"), &submodelID)
+	t.Cleanup(func() {
+		execDataset(t, db, pg.Delete("submodel").Where(goqu.Ex{"id": submodelID}))
+	})
+	metadata := goqu.Record{
+		"submodel_id": submodelID, "tenant_id": "Acme", "plant": "Berlin",
+		"classification": 0, "value_classification": 0,
+	}
+	var rootID string
+	readInsertResult(t, db, pg.Insert("basyx_rls.resource").Rows(metadata).Returning("auth_id"), &rootID)
+	name := goqu.Func("concat", "Property", goqu.C("n"))
+	series := pg.From(goqu.Func("generate_series", 1, count).As("n"))
+	execDataset(t, db, pg.Insert("submodel_element").Cols("submodel_id", "id_short", "idshort_path", "model_type").
+		FromQuery(series.Select(goqu.V(submodelID), name, name, goqu.V(11))))
+	inserted := pg.From("submodel_element").Where(goqu.Ex{"submodel_id": submodelID})
+	execDataset(t, db, pg.Insert("property_element").Cols("id", "value_type", "value_num").
+		FromQuery(inserted.Select("id", goqu.V(7), goqu.V(75))))
+	execDataset(t, db, pg.Insert("basyx_rls.resource").
+		Cols("submodel_id", "sme_id", "parent_auth_id", "tenant_id", "plant", "classification", "value_classification").
+		FromQuery(inserted.Select("submodel_id", "id", goqu.V(rootID), goqu.V("Acme"),
+			goqu.V("Berlin"), goqu.V(0), goqu.V(0))))
+}
+
+func readInsertResult(t *testing.T, db *sql.DB, insert *goqu.InsertDataset, destination any) {
+	t.Helper()
+	query, args, err := insert.ToSQL()
+	require.NoError(t, err)
+	require.NoError(t, db.QueryRowContext(t.Context(), query, args...).Scan(destination))
 }

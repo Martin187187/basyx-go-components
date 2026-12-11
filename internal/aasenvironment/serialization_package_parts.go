@@ -48,6 +48,8 @@ type serializationPackageParts struct {
 	supplementaries       []serializationSupplementaryPart
 	seenThumbnailURIs     map[string]struct{}
 	seenSupplementaryURIs map[string]struct{}
+	snapshotClose         func()
+	thumbnailSource       func(context.Context, string) (*serializationThumbnailPart, string, error)
 }
 
 func (s *SerializationAPIService) newSerializationPackageParts(format serializationFormat) (*serializationPackageParts, error) {
@@ -63,10 +65,17 @@ func (s *SerializationAPIService) newSerializationPackageParts(format serializat
 	}
 	return &serializationPackageParts{
 		service:               s,
+		thumbnailSource:       s.resolveSerializationThumbnailPart,
 		specURI:               specURI,
 		seenThumbnailURIs:     make(map[string]struct{}),
 		seenSupplementaryURIs: make(map[string]struct{}),
 	}, nil
+}
+
+func (parts *serializationPackageParts) closeSnapshot() {
+	if parts != nil && parts.snapshotClose != nil {
+		parts.snapshotClose()
+	}
 }
 
 // addThumbnail packages the default thumbnail of the AAS and rewrites its
@@ -78,7 +87,7 @@ func (parts *serializationPackageParts) addThumbnail(ctx context.Context, aas aa
 	if strings.TrimSpace(aas.AssetInformation().DefaultThumbnail().Path()) == "" {
 		return nil
 	}
-	thumbnailPart, resolvedURI, resolveErr := parts.service.resolveSerializationThumbnailPart(ctx, aas.ID())
+	thumbnailPart, resolvedURI, resolveErr := parts.thumbnailSource(ctx, aas.ID())
 	if resolveErr != nil || thumbnailPart == nil {
 		return resolveErr
 	}
@@ -100,8 +109,14 @@ func (parts *serializationPackageParts) addSupplementaries(ctx context.Context, 
 	if parts == nil {
 		return nil
 	}
+	return parts.addSupplementariesWith(ctx, submodel, parts.service.resolveSerializationSupplementaryPart)
+}
+
+type supplementaryResolver func(context.Context, *url.URL, AASXFileElementLocation) (*serializationSupplementaryPart, string, error)
+
+func (parts *serializationPackageParts) addSupplementariesWith(ctx context.Context, submodel aastypes.ISubmodel, resolve supplementaryResolver) error {
 	for _, fileLocation := range CollectSubmodelAASXFileElementLocations(submodel) {
-		part, resolvedReference, resolveErr := parts.service.resolveSerializationSupplementaryPart(ctx, parts.specURI, fileLocation)
+		part, resolvedReference, resolveErr := resolve(ctx, parts.specURI, fileLocation)
 		if resolveErr != nil {
 			return resolveErr
 		}

@@ -40,6 +40,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -61,22 +62,14 @@ func TestDPPLifecycleWithDockerCompose(t *testing.T) {
 	}
 	requireDockerCompose(t)
 
-	port := reserveLocalPort(t)
 	aasPort := reserveLocalPort(t)
-	databasePort := reserveLocalPort(t)
-	composeEnv := dppComposeEnvironment{apiPort: port, aasPort: aasPort, databasePort: databasePort}
+	composeEnv := dppComposeEnvironment{aasPort: aasPort}
 	projectName := fmt.Sprintf("dpp-lifecycle-it-%d", time.Now().UnixNano())
 	composeFile := "docker-compose.yml"
 	ctx, cancel := context.WithTimeout(context.TODO(), dppComposeTestTimeout)
 	defer cancel()
 
-	composeDown(t, context.TODO(), composeFile, projectName, composeEnv)
-	composeUp(ctx, t, composeFile, projectName, composeEnv)
-	t.Cleanup(func() {
-		composeDown(t, context.TODO(), composeFile, projectName, composeEnv)
-	})
-
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	baseURL, databasePort := startDPPCompose(ctx, t, composeFile, projectName, composeEnv)
 	aasBaseURL := fmt.Sprintf("http://127.0.0.1:%d", aasPort)
 	waitForDPPAPI(t, ctx, baseURL)
 	waitForDPPAPI(t, ctx, aasBaseURL)
@@ -134,6 +127,7 @@ func TestDPPLifecycleWithDockerCompose(t *testing.T) {
 	assertDPPSectionPathEquals(t, readBody, lifecycleCarbonFootprintSpec, "PcfCo2eq", json.Number("4180.75"))
 
 	createdVersionDate := latestDPPHistoryTimestamp(t, databasePort, dppID)
+	assertNoDPPHistoryAt(t, client, historyURL(baseURL, encodedDPPID, time.Time{}, "compressed"))
 	createdVersionBody := doJSON(t, client, http.MethodGet, historyURL(baseURL, encodedDPPID, createdVersionDate, "compressed"), nil, http.StatusOK)
 	assertDPPSectionPathEquals(t, createdVersionBody, lifecycleTechnicalDataSpec, "manufacturerName", "Acme GmbH")
 	assertDPPSectionPathEquals(t, createdVersionBody, lifecycleTechnicalDataSpec, "manual.url", "https://example.test/manual.pdf")
@@ -357,21 +351,17 @@ func requireDockerCompose(t *testing.T) {
 
 //nolint:revive
 type dppComposeEnvironment struct {
-	apiPort       int
-	aasPort       int
-	databasePort  int
-	keycloakPort  int
-	securityEnv   string
-	keycloakRealm string
+	aasPort           int
+	keycloakPort      int
+	securityEnv       string
+	keycloakRealm     string
+	policyEnforcement bool
 }
 
 func (environment dppComposeEnvironment) values() []string {
-	values := []string{fmt.Sprintf("DPP_IT_PORT=%d", environment.apiPort)}
+	values := []string{"DPP_IT_PORT=0", "DPP_IT_DB_PORT=0"}
 	if environment.aasPort != 0 {
 		values = append(values, fmt.Sprintf("DPP_IT_AAS_PORT=%d", environment.aasPort))
-	}
-	if environment.databasePort != 0 {
-		values = append(values, fmt.Sprintf("DPP_IT_DB_PORT=%d", environment.databasePort))
 	}
 	if environment.keycloakPort != 0 {
 		values = append(values, fmt.Sprintf("DPP_IT_KEYCLOAK_PORT=%d", environment.keycloakPort))
@@ -718,6 +708,11 @@ func latestDPPHistoryTimestamp(t *testing.T, databasePort int, aasID string) tim
 	defer func() {
 		_ = db.Close()
 	}()
+	return latestDPPHistoryTimestampInDatabase(t, db, aasID)
+}
+
+func latestDPPHistoryTimestampInDatabase(t *testing.T, db *sql.DB, aasID string) time.Time {
+	t.Helper()
 	dialect := goqu.Dialect("postgres")
 	aasEvents := dialect.From("aas_history").
 		Select("operation_time").
@@ -744,21 +739,54 @@ func latestDPPHistoryTimestamp(t *testing.T, databasePort int, aasID string) tim
 	return timestamp
 }
 
+func startDPPCompose(ctx context.Context, t *testing.T, composeFile, project string, env dppComposeEnvironment) (string, int) {
+	t.Helper()
+	t.Cleanup(func() { composeDown(t, context.WithoutCancel(ctx), composeFile, project, env) })
+	composeUp(ctx, t, composeFile, project, env)
+	published := func(service, containerPort string) int {
+		t.Helper()
+		cmd := composeCommand(ctx, env, env.composeArgs(composeFile, project, "port", service, containerPort)...)
+		data, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("TEST-DPP-COMPOSEPORT-LOOKUP %s: %v", service, err)
+		}
+		_, port, err := net.SplitHostPort(strings.TrimSpace(string(data)))
+		if err != nil {
+			t.Fatalf("TEST-DPP-COMPOSEPORT-ADDRESS %s: %v", service, err)
+		}
+		n, err := strconv.Atoi(port)
+		if err != nil || n <= 0 || n > 65535 {
+			t.Fatalf("TEST-DPP-COMPOSEPORT-NUMBER %s: %q", service, port)
+		}
+		return n
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", published("dpp-api", "8080")), published("db", "5432")
+}
+
 func composeUp(ctx context.Context, t *testing.T, composeFile string, projectName string, environment dppComposeEnvironment) {
 	t.Helper()
-	runComposeCommand(ctx, t, environment, "docker compose build failed", "compose", "-f", composeFile, "-p", projectName, "build", "--no-cache")
-	runComposeCommand(ctx, t, environment, "docker compose up failed", "compose", "-f", composeFile, "-p", projectName, "up", "-d")
+	runComposeCommand(ctx, t, environment, "docker compose build failed", environment.composeArgs(composeFile, projectName, "build")...)
+	runComposeCommand(ctx, t, environment, "docker compose up failed", environment.composeArgs(composeFile, projectName, "up", "-d")...)
 }
 
 //nolint:revive
 func composeDown(t *testing.T, ctx context.Context, composeFile string, projectName string, environment dppComposeEnvironment) {
 	t.Helper()
-	args := []string{"compose", "-f", composeFile, "-p", projectName, "down", "-v", "--remove-orphans"}
+	args := environment.composeArgs(composeFile, projectName, "down", "-v", "--remove-orphans")
 	cmd := composeCommand(ctx, environment, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Logf("docker compose down failed: %v\n%s", err, output)
 	}
+}
+
+func (environment dppComposeEnvironment) composeArgs(composeFile, projectName string, command ...string) []string {
+	args := []string{"compose", "-f", composeFile}
+	if environment.policyEnforcement {
+		args = append(args, "-f", "docker-compose-enforcement.yml")
+	}
+	args = append(args, "-p", projectName)
+	return append(args, command...)
 }
 
 func runComposeCommand(ctx context.Context, t *testing.T, environment dppComposeEnvironment, errorMessage string, args ...string) {
@@ -885,6 +913,22 @@ func dppElementJSONPath(sectionName string, elementNames ...string) string {
 
 func jsonPathMember(value string) string {
 	return "['" + strings.ReplaceAll(value, "'", "\\'") + "']"
+}
+
+func assertNoDPPHistoryAt(t *testing.T, client *http.Client, target string) {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.Do(request) //nolint:gosec
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusNotFound || response.Header.Get("ETag") != "" {
+		t.Fatalf("missing DPP history: status %d, ETag %q", response.StatusCode, response.Header.Get("ETag"))
+	}
 }
 
 func historyURL(baseURL string, encodedDPPID string, date time.Time, representation string) string {

@@ -52,50 +52,12 @@ import (
 	"github.com/FriedJannik/aas-go-sdk/stringification"
 	"github.com/doug-martin/goqu/v9"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/pagination"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
 )
-
-// InsertAssetAdministrationShellDescriptor creates a new AssetAdministrationShellDescriptor
-// and all its related entities (display name, description, administration,
-// endpoints, specific asset IDs, extensions and submodel descriptors).
-//
-// The operation runs in its own database transaction. If any part of the write
-// fails, the transaction is rolled back and no partial data is left behind.
-//
-// Parameters:
-//   - ctx: request context used for cancellation/deadlines
-//   - db:  open SQL database handle
-//   - aasd: descriptor to persist
-//
-// Returns an error when SQL building/execution fails or when writing any of the
-// dependent rows fails. Errors are wrapped into common errors where relevant.
-func InsertAssetAdministrationShellDescriptor(ctx context.Context, db *sql.DB, aasd model.AssetAdministrationShellDescriptor) (model.AssetAdministrationShellDescriptor, error) {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return model.AssetAdministrationShellDescriptor{}, common.NewInternalServerError("Failed to start postgres transaction. See console for information.")
-	}
-	defer func() {
-		if rec := recover(); rec != nil {
-			_ = tx.Rollback()
-		}
-	}()
-	if err = InsertAdministrationShellDescriptorTx(ctx, tx, aasd); err != nil {
-		_ = tx.Rollback()
-		return model.AssetAdministrationShellDescriptor{}, err
-	}
-	if CanSkipPostInsertReadback(ctx) {
-		return aasd, common.CommitTransaction(tx)
-	}
-	result, err := GetAssetAdministrationShellDescriptorByIDTx(ctx, tx, aasd.Id)
-	if err != nil {
-		_ = tx.Rollback()
-		return model.AssetAdministrationShellDescriptor{}, err
-	}
-	return result, common.CommitTransaction(tx)
-}
 
 // CanSkipCreateReadback reports whether create readback can be skipped.
 //
@@ -286,24 +248,21 @@ func insertAdministrationShellDescriptorDetailsTx(ctx context.Context, tx *sql.T
 	return createSubModelDescriptors(tx, sql.NullInt64{Int64: descriptorID, Valid: true}, aasd.SubmodelDescriptors)
 }
 
-func lockAASDescriptorUpsertTx(ctx context.Context, tx *sql.Tx, aasID string) error {
-	sqlStr, args, err := buildAASDescriptorUpsertLockSQL(aasID)
-	if err != nil {
-		return common.NewInternalServerError("AASDESC-LOCKAASUPSERT-BUILDSQL " + err.Error())
+// LockAdministrationShellDescriptorsTx serializes descriptors and Discovery
+// entries, including identifiers that do not yet exist. Use the same key as
+// the descriptor history writer before taking any row or relationship locks.
+func LockAdministrationShellDescriptorsTx(ctx context.Context, tx *sql.Tx, aasIDs ...string) error {
+	if len(aasIDs) == 0 {
+		return nil
 	}
-
-	if _, err = tx.ExecContext(ctx, sqlStr, args...); err != nil {
-		return common.NewInternalServerError("AASDESC-LOCKAASUPSERT-EXECSQL " + err.Error())
+	q, args, err := common.PostgreSQLIdentifierLocks(history.TableDescriptor, aasIDs...).Prepared(true).ToSQL()
+	if err != nil {
+		return common.NewInternalServerError("AASDESC-LOCK-BUILDSQL " + err.Error())
+	}
+	if _, err = tx.ExecContext(ctx, q, args...); err != nil {
+		return common.NewInternalServerError("AASDESC-LOCK-EXECSQL " + err.Error())
 	}
 	return nil
-}
-
-func buildAASDescriptorUpsertLockSQL(aasID string) (string, []any, error) {
-	return goqu.
-		Dialect(common.Dialect).
-		Select(goqu.Func("pg_advisory_xact_lock", goqu.Func("hashtextextended", "aas_descriptor:"+aasID, int64(0)))).
-		Prepared(true).
-		ToSQL()
 }
 
 func selectAASDescriptorIDForUpdateTx(ctx context.Context, tx *sql.Tx, aasID string) (int64, bool, error) {
@@ -383,26 +342,6 @@ func buildAASDescriptorUpdateRecord(
 	return record
 }
 
-// GetAssetAdministrationShellDescriptorByID returns a fully materialized
-// AssetAdministrationShellDescriptor by its AAS Id string.
-//
-// The function loads optional related entities (administration, display name,
-// description, endpoints, specific asset IDs, extensions and submodel
-// descriptors) concurrently to minimize latency. If the AAS does not exist, a
-// NotFound error is returned.
-func GetAssetAdministrationShellDescriptorByID(
-	ctx context.Context, db *sql.DB, aasIdentifier string,
-) (model.AssetAdministrationShellDescriptor, error) {
-	result, _, err := listAssetAdministrationShellDescriptorsSingleStatement(ctx, db, 1, "", "", "", aasIdentifier, time.Time{}, time.Time{})
-	if err != nil {
-		return model.AssetAdministrationShellDescriptor{}, err
-	}
-	if len(result) != 1 {
-		return model.AssetAdministrationShellDescriptor{}, common.NewErrNotFound("AAS Descriptor not found")
-	}
-	return result[0], nil
-}
-
 // GetAssetAdministrationShellDescriptorByIDTx returns a fully materialized
 // AssetAdministrationShellDescriptor by its AAS Id string using the provided
 // transaction. It avoids concurrent queries, which are unsafe on *sql.Tx.
@@ -417,36 +356,6 @@ func GetAssetAdministrationShellDescriptorByIDTx(
 		return model.AssetAdministrationShellDescriptor{}, common.NewErrNotFound("AAS Descriptor not found")
 	}
 	return result[0], nil
-}
-
-// DeleteAssetAdministrationShellDescriptorByID deletes the descriptor for the
-// given AAS Id string. Deletion happens on the base descriptor row with ON
-// DELETE CASCADE removing dependent rows.
-//
-// The delete runs in its own transaction.
-func DeleteAssetAdministrationShellDescriptorByID(ctx context.Context, db *sql.DB, aasIdentifier string) error {
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return common.NewInternalServerError("Failed to start postgres transaction. See console for information.")
-	}
-	defer func() {
-		if rec := recover(); rec != nil {
-			_ = tx.Rollback()
-		}
-	}()
-
-	_, err = GetAssetAdministrationShellDescriptorByIDTx(ctx, tx, aasIdentifier)
-	if err != nil {
-		return err
-	}
-
-	err = deleteAssetAdministrationShellDescriptorByIDTx(ctx, tx, aasIdentifier)
-	if err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-
-	return common.CommitTransaction(tx)
 }
 
 // DeleteAssetAdministrationShellDescriptorByIDTx deletes a descriptor by AAS id
@@ -578,13 +487,13 @@ func buildListAASDescriptorPageQuery(
 			common.TAASDescriptor.Col(common.ColAASID).As("sort_aas_id"),
 		)
 
-	ds, err := auth.AddFormulaQueryFromContext(ctx, ds, collector)
+	ds, err := auth.ApplyReadableCursor(ctx, ds, common.TAASDescriptor.Col(common.ColAASID), cursor, collector)
 	if err != nil {
 		return nil, err
 	}
-
-	if cursor != "" {
-		ds = ds.Where(common.TAASDescriptor.Col(common.ColAASID).Gte(cursor))
+	ds, err = auth.AddFormulaQueryFromContext(ctx, ds, collector)
+	if err != nil {
+		return nil, err
 	}
 
 	if assetType != "" {
@@ -700,7 +609,6 @@ func ListAssetAdministrationShellDescriptorIdentifiers(
 	if err != nil {
 		return nil, "", err
 	}
-	page = requireAASDescriptorCursorExists(page, cursor)
 	sqlStr, args, err := page.Prepared(true).ToSQL()
 	if err != nil {
 		return nil, "", common.NewInternalServerError("AASREG-LISTAASIDS-BUILDQUERY " + err.Error())
@@ -726,18 +634,6 @@ func ListAssetAdministrationShellDescriptorIdentifiers(
 
 	identifiers, nextCursor := applyCursorLimit(identifiers, limit, func(identifier string) string { return identifier })
 	return identifiers, nextCursor, nil
-}
-
-func requireAASDescriptorCursorExists(page *goqu.SelectDataset, cursor string) *goqu.SelectDataset {
-	if cursor == "" {
-		return page
-	}
-	cursorAAS := goqu.T(common.TblAASDescriptor).As("cursor_aas")
-	cursorExists := goqu.Dialect(common.Dialect).From(cursorAAS).
-		Select(goqu.L("1")).
-		Where(cursorAAS.Col(common.ColAASID).Eq(cursor)).
-		Limit(1)
-	return page.Where(goqu.Exists(cursorExists))
 }
 
 // ExistsAASByID performs a lightweight existence check for an AAS by its Id

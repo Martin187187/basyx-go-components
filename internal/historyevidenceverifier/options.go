@@ -51,6 +51,7 @@ type cliOptions struct {
 	mutationEvidence      bool
 	expectedHeadHash      string
 	reBACAudit            bool
+	reBACArchive          bool
 }
 
 func parseFlags(args []string, stderr io.Writer) (cliOptions, error) {
@@ -82,6 +83,7 @@ func bindFlags(flags *flag.FlagSet, options *cliOptions) {
 	flags.BoolVar(&options.requireSignedManifest, "require-signed-manifest", false, "Reject unsigned manifests during verification")
 	flags.BoolVar(&options.mutationEvidence, "mutation", false, "Verify independent mutation evidence; -from and -to select event sequences")
 	flags.StringVar(&options.expectedHeadHash, "expected-head-hash", "", "Independently retained terminal event hash required for mutation verification, optional for -rebac-audit")
+	flags.BoolVar(&options.reBACArchive, "rebac-audit-archive", false, "Verify the private pre-cutover ReBAC audit chain and its WORM evidence")
 	flags.BoolVar(&options.reBACAudit, "rebac-audit", false, "Verify the hash chain and WORM evidence of the ReBAC audit trail")
 }
 
@@ -92,7 +94,7 @@ func validateCLIOptions(options cliOptions) error {
 	if strings.TrimSpace(options.recoveryCatalogPath) != "" && !options.recover {
 		return fmt.Errorf("HISTORY-EVIDENCE-CLI-RECOVERYCATALOG -recovery-catalog is only valid with -recover")
 	}
-	if options.reBACAudit {
+	if options.reBACAudit || options.reBACArchive {
 		return validateReBACAuditOptions(options)
 	}
 	if err := validateMutationOptions(options); err != nil {
@@ -128,7 +130,7 @@ func validateMutationOptions(options cliOptions) error {
 // validateReBACAuditOptions accepts verification of the ReBAC audit trail
 // with an optional independently retained head hash.
 func validateReBACAuditOptions(options cliOptions) error {
-	if enabledModeCount(options) > 0 || options.mutationEvidence || strings.TrimSpace(options.historyTable) != "" {
+	if enabledModeCount(options) > 0 || options.mutationEvidence || (options.reBACAudit && options.reBACArchive) || strings.TrimSpace(options.historyTable) != "" {
 		return fmt.Errorf("HISTORY-EVIDENCE-CLI-REBACAUDITMODE -rebac-audit only verifies and takes no history range")
 	}
 	if strings.TrimSpace(options.expectedHeadHash) != "" && !validExpectedHeadHash(options.expectedHeadHash) {

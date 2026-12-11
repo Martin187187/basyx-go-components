@@ -27,11 +27,15 @@ package abacpolicy
 
 import (
 	"context"
+	"database/sql"
+
 	"encoding/json"
+	"github.com/doug-martin/goqu/v9"
 	"strings"
 
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
+	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
 )
 
 type definitionKind string
@@ -48,6 +52,10 @@ const (
 // Definitions are read from the configured policy JSON so administrators can
 // inspect the exact draft, active, superseded, or rejected policy source.
 func (r *Repository) ListDefinitions(ctx context.Context, versionID int64) (PolicyDefinitions, error) {
+	if r.limitedManagement {
+		ds := goqu.Dialect("postgres").From(goqu.Func("basyx_enforcement.read_policy_definitions")).Select("document")
+		return inspectPolicyRows(ctx, r, versionID, ds, collectDefinitions)
+	}
 	version, err := r.loadPolicyVersion(ctx, r.db, versionID)
 	if err != nil {
 		return PolicyDefinitions{}, err
@@ -57,6 +65,25 @@ func (r *Repository) ListDefinitions(ctx context.Context, versionID int64) (Poli
 		return PolicyDefinitions{}, err
 	}
 	return definitionsFromPolicy(policy), nil
+}
+
+func collectDefinitions(rows *sql.Rows) (PolicyDefinitions, error) {
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return PolicyDefinitions{}, policyAdministrationError(err)
+		}
+		return PolicyDefinitions{}, common.NewErrNotFound("ABACPOLICY-GET-NOTFOUND policy version not found")
+	}
+	var raw []byte
+	if err := rows.Scan(&raw); err != nil {
+		return PolicyDefinitions{}, common.NewInternalServerError("ABACPOLICY-DEFINITIONS-SCAN " + err.Error())
+	}
+	var definitions PolicyDefinitions
+	if err := json.Unmarshal(raw, &definitions); err != nil {
+		return PolicyDefinitions{}, common.NewInternalServerError("ABACPOLICY-DEFINITIONS-DECODE " + err.Error())
+	}
+	return definitions, nil
 }
 
 // ListDefinitionsByKind loads one reusable definition section of a policy.
@@ -452,18 +479,11 @@ func normalizeDefinitionPath(kind string, name string) (definitionKind, string, 
 }
 
 func normalizeDefinitionKind(kind string) (definitionKind, error) {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "attributes", "attribute", "defattributes":
-		return definitionKindAttributes, nil
-	case "acls", "acl", "defacls":
-		return definitionKindACLs, nil
-	case "objects", "object", "defobjects":
-		return definitionKindObjects, nil
-	case "formulas", "formula", "defformulas":
-		return definitionKindFormulas, nil
-	default:
+	normalized := auth.CanonicalPolicyDefinitionKind(kind)
+	if normalized == "" {
 		return "", unsupportedDefinitionKindError(kind)
 	}
+	return definitionKind(normalized), nil
 }
 
 func normalizeDefinitionName(name string) (string, error) {

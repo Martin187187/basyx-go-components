@@ -106,6 +106,10 @@ func (s *ConceptDescriptionRepositoryAPIAPIService) QueryConceptDescriptions(ctx
 		return common.NewErrorResponse(err, http.StatusBadRequest, componentName, operation, "BadLimit"), nil
 	}
 
+	if s.d.UsesProtectedReader() {
+		ids, next, err := s.d.GetProtectedIdentifierPage(ctx, limit, decodedCursor, query)
+		return common.ProtectedIdentifierQueryResponse(componentName, operation, ids, next, err)
+	}
 	uintLimit64, convErr := strconv.ParseUint(strconv.FormatInt(int64(limit), 10), 10, 64)
 	if convErr != nil {
 		err := common.NewErrBadRequest("invalid limit")
@@ -183,6 +187,16 @@ func (s *ConceptDescriptionRepositoryAPIAPIService) GetAllConceptDescriptions(ct
 	if decodeErr != nil {
 		return common.NewErrorResponse(decodeErr, http.StatusBadRequest, componentName, "GetAllConceptDescriptions", "BadReference"), nil
 	}
+	if s.d.UsesProtectedReader() {
+		items, next, err := s.d.ProjectConceptPage(ctx, limit, decodedCursor, idShort, selectors, createdFrom, updatedFrom)
+		if common.IsErrServiceUnavailable(err) {
+			return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "GetAllConceptDescriptions", "Projection"), nil
+		}
+		if err != nil {
+			return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetAllConceptDescriptions", "Unhandled"), nil
+		}
+		return pagedResponse(items, next), nil
+	}
 	ctx, referenceErr := auth.WithAuthorizedReferenceSelectors(ctx, auth.SemanticResourceCD, selectors...)
 	if referenceErr != nil {
 		return common.NewErrorResponse(referenceErr, http.StatusInternalServerError, componentName, "GetAllConceptDescriptions", "BuildAuthorizedSelectors"), nil
@@ -213,31 +227,36 @@ func (s *ConceptDescriptionRepositoryAPIAPIService) GetAllConceptDescriptions(ct
 
 // GetAllConceptDescriptionsRecentChanges returns changed Concept Descriptions.
 func (s *ConceptDescriptionRepositoryAPIAPIService) GetAllConceptDescriptionsRecentChanges(ctx context.Context, createdFrom time.Time, updatedFrom time.Time, limit int32, cursor string) (model.ImplResponse, error) {
+	const operation = "GetAllConceptDescriptionsRecentChanges"
 	decodedCursor, decodeErr := common.DecodeAPICursor(cursor)
 	if decodeErr != nil {
-		return common.NewErrorResponse(decodeErr, http.StatusBadRequest, componentName, "GetAllConceptDescriptionsRecentChanges", "BadCursor"), nil
+		return common.NewErrorResponse(decodeErr, http.StatusBadRequest, componentName, operation, "BadCursor"), nil
 	}
 
 	normalizedLimit, limitErr := common.NormalizeRecentChangesLimit(limit)
 	if limitErr != nil {
-		return common.NewErrorResponse(limitErr, http.StatusBadRequest, componentName, "GetAllConceptDescriptionsRecentChanges", "BadRequest"), nil
+		return common.NewErrorResponse(limitErr, http.StatusBadRequest, componentName, operation, "BadRequest"), nil
+	}
+
+	if s.d.UsesProtectedReader() {
+		return s.getProtectedConceptRecentChanges(ctx, normalizedLimit, decodedCursor, createdFrom, updatedFrom), nil
 	}
 
 	uintLimit64, convErr := strconv.ParseUint(strconv.FormatInt(int64(normalizedLimit), 10), 10, 64)
 	if convErr != nil {
 		err := common.NewErrBadRequest("invalid limit")
-		return common.NewErrorResponse(err, http.StatusBadRequest, componentName, "GetAllConceptDescriptionsRecentChanges", "BadLimit"), nil
+		return common.NewErrorResponse(err, http.StatusBadRequest, componentName, operation, "BadLimit"), nil
 	}
 
 	cds, nextCursor, err := s.d.GetConceptDescriptions(ctx, nil, uint(uintLimit64), &decodedCursor, createdFrom, updatedFrom)
 	if err != nil {
 		switch {
 		case common.IsErrBadRequest(err):
-			return common.NewErrorResponse(err, http.StatusBadRequest, componentName, "GetAllConceptDescriptionsRecentChanges", "BadRequest"), nil
+			return common.NewErrorResponse(err, http.StatusBadRequest, componentName, operation, "BadRequest"), nil
 		case common.IsErrDenied(err):
-			return common.NewErrorResponse(err, http.StatusForbidden, componentName, "GetAllConceptDescriptionsRecentChanges", "Denied"), nil
+			return common.NewErrorResponse(err, http.StatusForbidden, componentName, operation, "Denied"), nil
 		default:
-			return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetAllConceptDescriptionsRecentChanges", "Unhandled"), nil
+			return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, operation, "Unhandled"), nil
 		}
 	}
 
@@ -246,7 +265,7 @@ func (s *ConceptDescriptionRepositoryAPIAPIService) GetAllConceptDescriptionsRec
 	for _, cd := range cds {
 		if cd == nil {
 			err = common.NewInternalServerError("CDREPO-GETCDRECENT-NILCD loaded ConceptDescription is nil")
-			return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetAllConceptDescriptionsRecentChanges", "GetConceptDescriptions"), nil
+			return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, operation, "GetConceptDescriptions"), nil
 		}
 		if _, seen := seenIDs[cd.ID()]; seen {
 			continue
@@ -265,6 +284,18 @@ func (s *ConceptDescriptionRepositoryAPIAPIService) GetAllConceptDescriptionsRec
 		})
 	}
 	return pagedResponse(changes, nextCursor), nil
+}
+
+func (s *ConceptDescriptionRepositoryAPIAPIService) getProtectedConceptRecentChanges(ctx context.Context, limit int32, cursor string, created, updated time.Time) model.ImplResponse {
+	changes, next, err := s.d.ProjectConceptRecentChanges(ctx, limit, cursor, created, updated)
+	if err == nil {
+		return pagedResponse(changes, next)
+	}
+	status := http.StatusInternalServerError
+	if common.IsErrServiceUnavailable(err) {
+		status = http.StatusServiceUnavailable
+	}
+	return common.NewErrorResponse(err, status, componentName, "GetAllConceptDescriptionsRecentChanges", "ProtectedProjection")
 }
 
 // GetAllConceptDescriptionRecentChanges is kept for compatibility with older generated code.
@@ -302,18 +333,16 @@ func (s *ConceptDescriptionRepositoryAPIAPIService) GetConceptDescriptionById(ct
 	if err != nil {
 		return common.NewErrorResponse(err, http.StatusBadRequest, componentName, "GetConceptDescriptionById", "URLDecode"), nil
 	}
-	cd, err := s.d.GetConceptDescriptionByID(ctx, string(decodedIdentifier))
-	if err != nil {
-		switch {
-		case common.IsErrBadRequest(err):
-			return common.NewErrorResponse(err, http.StatusBadRequest, componentName, "GetConceptDescriptionById", "BadRequest"), nil
-		case common.IsErrDenied(err):
-			return common.NewErrorResponse(err, http.StatusForbidden, componentName, "GetConceptDescriptionById", "Denied"), nil
-		case common.IsErrNotFound(err):
-			return common.NewErrorResponse(err, http.StatusNotFound, componentName, "GetConceptDescriptionById", "NotFound"), nil
-		default:
-			return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetConceptDescriptionById", "Unhandled"), nil
+	id := string(decodedIdentifier)
+	if projected, handled, err := s.d.ProjectConceptResponse(ctx, id); handled {
+		if err != nil {
+			return conceptPointError(err), nil
 		}
+		return model.Response(http.StatusOK, projected), nil
+	}
+	cd, err := s.d.GetConceptDescriptionByID(ctx, id)
+	if err != nil {
+		return conceptPointError(err), nil
 	}
 
 	var jsonable map[string]any
@@ -323,6 +352,21 @@ func (s *ConceptDescriptionRepositoryAPIAPIService) GetConceptDescriptionById(ct
 	}
 
 	return model.Response(http.StatusOK, jsonable), nil
+}
+
+func conceptPointError(err error) model.ImplResponse {
+	switch {
+	case common.IsErrBadRequest(err):
+		return common.NewErrorResponse(err, http.StatusBadRequest, componentName, "GetConceptDescriptionById", "BadRequest")
+	case common.IsErrDenied(err):
+		return common.NewErrorResponse(err, http.StatusForbidden, componentName, "GetConceptDescriptionById", "Denied")
+	case common.IsErrServiceUnavailable(err):
+		return common.NewErrorResponse(err, http.StatusServiceUnavailable, componentName, "GetConceptDescriptionById", "Projection")
+	case common.IsErrNotFound(err):
+		return common.NewErrorResponse(err, http.StatusNotFound, componentName, "GetConceptDescriptionById", "NotFound")
+	default:
+		return common.NewErrorResponse(err, http.StatusInternalServerError, componentName, "GetConceptDescriptionById", "Unhandled")
+	}
 }
 
 // PutConceptDescriptionById - Creates or updates an existing Concept Description

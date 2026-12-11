@@ -39,6 +39,7 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/abacpolicy"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/rebac"
 	"github.com/eclipse-basyx/basyx-go-components/internal/registrysync"
 	smregistrydb "github.com/eclipse-basyx/basyx-go-components/internal/smregistry/persistence"
@@ -143,6 +144,9 @@ func setupSecurity(ctx context.Context, cfg *common.Config, apiRouter *chi.Mux, 
 			return err
 		}
 		extensions = runtime.Extensions()
+	}
+	if cfg.PolicyEnforcementEnabled && cfg.ABAC.Enabled {
+		return abacpolicy.SetupPinnedDPPSecurity(ctx, cfg, apiRouter, db, extensions)
 	}
 	return auth.SetupSecurityWithFileModel(ctx, cfg, apiRouter, extensions)
 }

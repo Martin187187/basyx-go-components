@@ -41,6 +41,9 @@ import (
 // the active policy in place. The clone receives a new version_id and can be
 // edited, validated, and activated independently.
 func (r *Repository) ClonePolicyVersion(ctx context.Context, versionID int64) (*PolicyVersion, error) {
+	if r.limitedManagement {
+		return r.changeBoundDraft(ctx, versionID, "clone", r.cloneBoundVersion)
+	}
 	actor := actorFromContext(ctx, "ClonePolicyVersion", managementBasePath)
 	var cloned PolicyVersion
 	err := common.ExecuteInTransaction(r.db, "ABACPOLICY-CLONE-BEGINTX", "ABACPOLICY-CLONE-COMMIT", func(tx *sql.Tx) error {
@@ -237,8 +240,11 @@ func (r *Repository) updateDraftPolicy(
 	ctx context.Context,
 	versionID int64,
 	operation string,
-	mutate func(PolicyVersion, *grammar.AccessRuleModelSchemaJSON) error,
+	mutate draftEdit,
 ) (*PolicyVersion, error) {
+	if r.limitedManagement {
+		return r.editBoundDraft(ctx, versionID, mutate)
+	}
 	actor := actorFromContext(ctx, operation, managementBasePath)
 	var updated PolicyVersion
 	err := common.ExecuteInTransaction(r.db, "ABACPOLICY-DRAFT-BEGINTX", "ABACPOLICY-DRAFT-COMMIT", func(tx *sql.Tx) error {
@@ -249,20 +255,9 @@ func (r *Repository) updateDraftPolicy(
 		if version.Status != StatusStaged {
 			return common.NewErrConflict("ABACPOLICY-DRAFT-IMMUTABLE only staged policy versions are editable")
 		}
-		policy, decodeErr := decodeConfiguredPolicy(version.ConfiguredPolicyJSON)
-		if decodeErr != nil {
-			return decodeErr
-		}
-		if mutateErr := mutate(version, &policy); mutateErr != nil {
-			return mutateErr
-		}
-		raw, canonicalErr := common.CanonicalJSON(policy)
-		if canonicalErr != nil {
-			return common.NewInternalServerError("ABACPOLICY-DRAFT-CANONICAL " + canonicalErr.Error())
-		}
-		materialized, materializeErr := auth.MaterializeABACPolicy(raw, r.apiRouter, r.basePath)
-		if materializeErr != nil {
-			return common.NewErrBadRequest("ABACPOLICY-DRAFT-MATERIALIZE " + materializeErr.Error())
+		materialized, err := r.materializeDraftEdit(version, mutate)
+		if err != nil {
+			return err
 		}
 		var replaceErr error
 		updated, replaceErr = r.replaceMaterializationTx(ctx, tx, versionID, materialized, actor)
@@ -272,6 +267,27 @@ func (r *Repository) updateDraftPolicy(
 		return nil, err
 	}
 	return &updated, nil
+}
+
+type draftEdit func(PolicyVersion, *grammar.AccessRuleModelSchemaJSON) error
+
+func (r *Repository) materializeDraftEdit(version PolicyVersion, mutate draftEdit) (auth.MaterializedABACPolicy, error) {
+	policy, err := decodeConfiguredPolicy(version.ConfiguredPolicyJSON)
+	if err != nil {
+		return auth.MaterializedABACPolicy{}, err
+	}
+	if err := mutate(version, &policy); err != nil {
+		return auth.MaterializedABACPolicy{}, err
+	}
+	raw, err := common.CanonicalJSON(policy)
+	if err != nil {
+		return auth.MaterializedABACPolicy{}, common.NewInternalServerError("ABACPOLICY-DRAFT-CANONICAL " + err.Error())
+	}
+	materialized, err := auth.MaterializeABACPolicy(raw, r.apiRouter, r.basePath)
+	if err != nil {
+		return auth.MaterializedABACPolicy{}, common.NewErrBadRequest("ABACPOLICY-DRAFT-MATERIALIZE " + err.Error())
+	}
+	return materialized, nil
 }
 
 func decodeConfiguredPolicy(raw json.RawMessage) (grammar.AccessRuleModelSchemaJSON, error) {

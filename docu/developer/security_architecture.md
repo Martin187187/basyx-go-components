@@ -213,7 +213,7 @@ Outcomes:
 
 CREATE authorization is evaluated against the staged resource or created subtree inside the transaction. UPDATE and PATCH authorization must be true for both the complete current state and the complete prospective state after applying the operation's replacement or merge semantics. Checks happen before commit, and denial rolls back model, binary, history, and evidence changes.
 
-Fragment filters shape read responses. Internal mutation merge states and history snapshot reads use complete persisted state. History snapshot reads ignore response filters regardless of whether WORM evidence is enabled; write authorization and audit metadata still use the original request context.
+Fragment filters shape read responses. Internal mutation merge states and recorded history snapshots use complete persisted state, regardless of whether WORM evidence is enabled; write authorization and audit metadata still use the original request context. Because stored snapshots cannot be filtered, `$history` and historical DPP reads return `404 Not Found` when the caller's ABAC decision leaves a formula or fragment filter.
 
 Submodel element metadata PATCH writes only the supplied metadata fields. It does not copy stored values or children into the write payload. Property and Range valueType changes read and convert the current value under transaction locks; authorization and metamodel checks run before commit.
 
@@ -425,6 +425,20 @@ Object coverage follows these BaSyx rules:
   elements keep the formulas of the superpath rules. Without a matching shell
   rule the request is answered with `403`, and a shell excluded by a formula
   is answered with `404`. ReBAC grants on the shell still apply.
+- Superpath checks keep each allow rule's formula and filters together. After
+  resolving caller attributes, shell checks accept `$aas` fields, while
+  Submodel and element checks accept `$sm` and `$sme` fields. A rule whose
+  remaining formula or an applicable filter condition refers to another model
+  resource is excluded from that check as a complete grant alternative.
+  Filters targeting a different resource remain irrelevant to that backend.
+  Mixed-resource formulas are not split or weakened. Formula-free and
+  caller-attribute-only `ROUTE` grants continue to match the original
+  superpath. This scoping does not change query endpoint authorization.
+- DELETE and Submodel superpath PATCH operations return no model fragments.
+  Their initial and derived authorization checks omit `FILTER` and
+  `FILTERLIST` response masks, including during the enclosing shell check.
+  The required rights, `FORMULA` conditions, and ReBAC resource grants still
+  apply.
 - An `IDENTIFIABLE` `$sm` object covers the Submodel and its Submodel Elements.
 - A `$sme` `REFERABLE` covers the named element and all descendants at segment
   boundaries. For example, `Metrics` covers `Metrics.Temperature`, but not
@@ -434,6 +448,68 @@ Object coverage follows these BaSyx rules:
   inheritance.
 - A `FRAGMENT` object covers only its named element path and field fragment;
   it does not inherit the Referable subtree behavior.
+
+### ROUTE matching
+
+ABAC matches `ROUTE` objects against a canonical form of the request path. The
+path is split at the separators the router sees, each segment is decoded once,
+and only `%` and `/` inside a segment are encoded again, as `%25` and `%2F`.
+Every request therefore has exactly one spelling, and a slash inside a value
+never acts as a separator.
+
+| Client sends | ABAC matches |
+| --- | --- |
+| `/v1/dpps/urn:x%2Fp1/elements/a` | `/v1/dpps/urn:x%2Fp1/elements/a` |
+| `/submodels/abc/submodel-elements/List%5B0%5D` | `/submodels/abc/submodel-elements/List[0]` |
+| `/v1/dpps/a%25b` | `/v1/dpps/a%25b` |
+
+Write `ROUTE` values in the same notation:
+
+- `/` is always a path separator.
+- A slash inside a value is written `%2F`, a percent sign inside a value `%25`.
+  Every other character is written as plain text. `%` is not allowed in any
+  other form.
+- `*` matches any characters, including separators. It never stops inside
+  `%2F` or `%25`. In routes mapped from `IDENTIFIABLE`, `REFERABLE` and
+  `DESCRIPTOR` objects, `**` matches any characters and `*` the characters of
+  one segment.
+- `.` and `..` segments and empty segments are not allowed. A trailing `/` is
+  ignored.
+- A route must not start or end with whitespace. Both JSON forms,
+  `{"ROUTE": "..."}` and `{"ROUTE": {"Route": "..."}}`, keep the route exactly
+  as written.
+
+| Target | `ROUTE` |
+| --- | --- |
+| Passport `urn:x/p1` | `/v1/dpps/urn:x%2Fp1` |
+| Identifier `a%b` | `/v1/dpps/a%25b` |
+| Identifier containing the text `%2F` | `/v1/dpps/a%252Fb` |
+
+Routes are validated and compiled when a policy is loaded, from a file or from
+the policy repository. A policy with an invalid route does not load. ABAC
+rejects requests whose path contains `.` or `..` segments (also when encoded),
+empty segments or control characters with `400` before authorization and
+routing. Submodel and AAS element endpoints decode the `idShortPath` once and
+reject it with `400` unless it is a valid idShortPath: idShorts joined by `.`
+with numeric list indices, each idShort starting with a letter and containing
+only letters, digits, `_` and `-`. A valid idShortPath contains neither `/` nor
+`%`, so the element the endpoint reads is exactly the one ABAC checks.
+
+Query authorization derives Submodel and element coverage from `ROUTE` values
+only for these shapes, relative to the base path; any other shape grants no
+coverage in queries:
+
+```text
+*   /*   /query/submodels   /submodels   /submodels/{REP}
+/submodels/{SM}[/**]   /submodels/{SM}/{REP}
+/submodels/{SM}/submodel-elements[/{REP}]
+/submodels/{SM}/submodel-elements/{EP}[/**]
+/shells/{AAS}/submodels/{SM}...   (same suffixes, limited to that AAS)
+
+SM, AAS  base64url identifier, as written, or * or **
+EP       idShorts joined by "." with numeric list indices, as written, or * or **
+REP      $metadata | $value | $reference | $path
+```
 
 ### Environment upload and serialization
 

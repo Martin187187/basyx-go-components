@@ -28,8 +28,7 @@ package auth
 
 import (
 	"fmt"
-	"path"
-	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/eclipse-basyx/basyx-go-components/internal/common"
@@ -49,7 +48,6 @@ type identifiableRouteMapping = scopedFilteredRouteMapping
 type referableRouteMapping struct {
 	scope              string
 	route              string
-	hasWildcard        bool
 	useFilter          bool
 	includeDescendants bool
 }
@@ -321,78 +319,66 @@ var identifiableRouteMappings = []identifiableRouteMapping{
 var referableRouteMappings = []referableRouteMapping{
 	// Submodel element collection endpoints can be narrowed via an ABAC filter.
 	{
-		scope:       "$sme",
-		route:       "/submodels/%s/submodel-elements",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/submodels/%s/submodel-elements",
+		useFilter: true,
 	},
 	{
-		scope:       "$sme",
-		route:       "/submodels/%s/submodel-elements/$metadata",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/submodels/%s/submodel-elements/$metadata",
+		useFilter: true,
 	},
 	{
-		scope:       "$sme",
-		route:       "/submodels/%s/submodel-elements/$value",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/submodels/%s/submodel-elements/$value",
+		useFilter: true,
 	},
 	{
-		scope:       "$sme",
-		route:       "/submodels/%s/submodel-elements/$reference",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/submodels/%s/submodel-elements/$reference",
+		useFilter: true,
 	},
 	{
-		scope:       "$sme",
-		route:       "/submodels/%s/submodel-elements/$path",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/submodels/%s/submodel-elements/$path",
+		useFilter: true,
 	},
 	// Element route, descendants, and element sub-resources.
 	{
 		scope:              "$sme",
 		route:              "/submodels/%s/submodel-elements/%s",
-		hasWildcard:        true,
 		useFilter:          false,
 		includeDescendants: true,
 	},
 	// AAS Environment SME superpaths require an explicit $sme object.
 	{
-		scope:       "$sme",
-		route:       "/shells/*/submodels/%s/submodel-elements",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/shells/*/submodels/%s/submodel-elements",
+		useFilter: true,
 	},
 	{
-		scope:       "$sme",
-		route:       "/shells/*/submodels/%s/submodel-elements/$metadata",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/shells/*/submodels/%s/submodel-elements/$metadata",
+		useFilter: true,
 	},
 	{
-		scope:       "$sme",
-		route:       "/shells/*/submodels/%s/submodel-elements/$value",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/shells/*/submodels/%s/submodel-elements/$value",
+		useFilter: true,
 	},
 	{
-		scope:       "$sme",
-		route:       "/shells/*/submodels/%s/submodel-elements/$reference",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/shells/*/submodels/%s/submodel-elements/$reference",
+		useFilter: true,
 	},
 	{
-		scope:       "$sme",
-		route:       "/shells/*/submodels/%s/submodel-elements/$path",
-		hasWildcard: true,
-		useFilter:   true,
+		scope:     "$sme",
+		route:     "/shells/*/submodels/%s/submodel-elements/$path",
+		useFilter: true,
 	},
 	{
 		scope:              "$sme",
 		route:              "/shells/*/submodels/%s/submodel-elements/%s",
-		hasWildcard:        true,
 		useFilter:          false,
 		includeDescendants: true,
 	},
@@ -443,38 +429,31 @@ func mapReferableValueToRoute(referableValue grammar.ReferableValue, basePath st
 
 	routeFilter := buildStringEqFilter("$sme."+idShortPath+"#idShort", lastPathSegment)
 
+	submodel := "*"
+	if !referableValue.ID.IsAll {
+		submodel = common.EncodeString(referableValue.ID.ID)
+	}
 	for _, mapping := range referableRouteMappings {
 		if mapping.scope != referableValue.Scope {
 			continue
 		}
-
-		smIDPart := "*"
-		if !referableValue.ID.IsAll {
-			smIDPart = common.EncodeString(referableValue.ID.ID)
-		}
-
-		route := mapping.route
-		if strings.Count(route, "%s") == 2 {
-			route = fmt.Sprintf(route, smIDPart, idShortPath)
-		} else {
-			route = fmt.Sprintf(route, smIDPart)
-		}
-
-		if mapping.useFilter {
-			routes = append(routes, RouteWithFilter{
-				route: joinBasePath(basePath, route),
-				le:    routeFilter,
-			})
-			continue
-		}
-
-		mappedRoute := joinBasePath(basePath, route)
-		routes = append(routes, RouteWithFilter{route: mappedRoute})
-		if mapping.includeDescendants {
-			routes = append(routes, referableRouteVariants(mappedRoute)...)
+		for _, route := range referablePathRoutes(basePath, mapping, submodel, idShortPath) {
+			if mapping.useFilter {
+				route.le = routeFilter
+			}
+			routes = append(routes, route)
 		}
 	}
+	return routes
+}
 
+func referablePathRoutes(base string, mapping referableRouteMapping, submodel, element string) []RouteWithFilter {
+	route := strings.Replace(mapping.route, "%s", submodel, 1)
+	route = joinBasePath(base, strings.Replace(route, "%s", element, 1))
+	routes := []RouteWithFilter{{route: route}}
+	if mapping.includeDescendants {
+		routes = append(routes, referableRouteVariants(route)...)
+	}
 	return routes
 }
 
@@ -509,6 +488,7 @@ func mapScopedIdentifierValueToRoute(scope string, identifier grammar.Identifier
 				route: joinBasePath(basePath, mapping.route),
 				le:    extraFilter,
 			})
+			continue
 		}
 
 		routes = append(routes, RouteWithFilter{
@@ -529,6 +509,56 @@ func buildWildcardRoute(basePath string, mapping scopedFilteredRouteMapping) Rou
 	}
 }
 
+// SemanticObjectRoute describes a public route for a wildcard or a named policy object.
+// Named objects on collection routes also constrain the returned resource identifier.
+type SemanticObjectRoute struct {
+	Kind              grammar.OBJECTTYPE
+	Scope             string
+	WildcardPattern   string
+	IdentifierPattern string
+	IdentifierSegment int
+	FilterField       string
+}
+
+// SemanticObjectRoutes supplies the same route patterns to database policy publication.
+func SemanticObjectRoutes() []SemanticObjectRoute {
+	var routes []SemanticObjectRoute
+	for _, family := range []struct {
+		kind     grammar.OBJECTTYPE
+		mappings []scopedFilteredRouteMapping
+	}{{grammar.Identifiable, identifiableRouteMappings}, {grammar.Descriptor, descriptorRouteMappings}} {
+		for _, mapping := range family.mappings {
+			filter := mapping.filterField
+			if mapping.hasWildcard {
+				filter = ""
+			}
+			routes = append(routes, SemanticObjectRoute{
+				Kind: family.kind, Scope: mapping.scope, FilterField: filter,
+				WildcardPattern:   routePatternExpression(buildWildcardRoute("", mapping).route, true),
+				IdentifierPattern: routePatternExpression(mapping.route, true),
+				IdentifierSegment: slices.Index(strings.Split(mapping.route, "/"), "%s") + 1,
+			})
+		}
+	}
+	for _, mapping := range referableRouteMappings {
+		field := ""
+		if mapping.useFilter {
+			field = "element_subtree"
+		}
+		wildcards := referablePathRoutes("", mapping, "*", "%p")
+		// Substitution happens in PostgreSQL after the public policy has been validated.
+		for index, route := range referablePathRoutes("", mapping, "%i", "%p") {
+			routes = append(routes, SemanticObjectRoute{
+				Kind: grammar.Referable, Scope: mapping.scope, FilterField: field,
+				WildcardPattern:   routePatternExpression(wildcards[index].route, true),
+				IdentifierPattern: routePatternExpression(route.route, true),
+				IdentifierSegment: slices.Index(strings.Split(route.route, "/"), "%i") + 1,
+			})
+		}
+	}
+	return routes
+}
+
 func buildStringEqFilter(fieldPath string, value string) *grammar.LogicalExpression {
 	field := grammar.ModelStringPattern(fieldPath)
 	standardString := grammar.StandardString(value)
@@ -546,8 +576,9 @@ func buildStringEqFilter(fieldPath string, value string) *grammar.LogicalExpress
 // can be used to further constrain the result set (e.g. as an additional
 // backend filter).
 type AccessWithLE struct {
-	access bool
-	le     *grammar.LogicalExpression
+	access    bool
+	le        *grammar.LogicalExpression
+	coverages []semanticObjectCoverage
 }
 
 type objectMatchContext struct {
@@ -567,136 +598,65 @@ func identifiableCollectionRoute(resource SemanticResourceKind) string {
 	}
 }
 
-func matchObjects(objects []grammar.ObjectItem, requestPath, basePath string, scope *objectMatchContext) AccessWithLE {
-	if scope == nil {
-		return matchRouteObjectsObjItem(objects, requestPath, basePath)
+func (objects compiledRuleObjects) match(requestPath, basePath string, scope *objectMatchContext) AccessWithLE {
+	requestPath = normalizeRoutePath(requestPath)
+	identifiedPath := requestPath
+	if scope != nil {
+		target := identifiableCollectionRoute(scope.identifiableResource)
+		if target == "" {
+			return AccessWithLE{}
+		}
+		identifiedPath = normalizeRoutePath(joinBasePath(basePath, target))
 	}
-	target := identifiableCollectionRoute(scope.identifiableResource)
-	if target == "" {
-		return AccessWithLE{}
-	}
-	eligible := make([]grammar.ObjectItem, 0, len(objects))
+	var filters []grammar.LogicalExpression
+	var coverages []semanticObjectCoverage
 	for _, object := range objects {
-		if object.Kind == grammar.Route || object.Kind == grammar.Identifiable {
-			eligible = append(eligible, object)
-		}
-	}
-	return matchRouteObjectsWithIdentifiablePath(eligible, requestPath, joinBasePath(basePath, target), basePath)
-}
-
-// matchRouteObjectsObjItem returns true if any ROUTE object matches the request
-// path. Supports exact match, prefix match using "/*", and global wildcards.
-func matchRouteObjectsObjItem(objs []grammar.ObjectItem, reqPath string, basePath string) AccessWithLE {
-	return matchRouteObjectsWithIdentifiablePath(objs, reqPath, reqPath, basePath)
-}
-
-func matchRouteObjectsWithIdentifiablePath(objs []grammar.ObjectItem, reqPath, identifiablePath, basePath string) AccessWithLE {
-	var logicalExpressions []grammar.LogicalExpression
-	access := false
-	for _, oi := range objs {
-		switch oi.Kind {
-		case grammar.Route:
-			if matchRouteACL(joinBasePath(basePath, oi.Route.Route), reqPath) {
-				return AccessWithLE{access: true}
-			}
-		case grammar.Descriptor:
-			desc := oi.Descriptor
-			if desc != nil {
-				if appendMatchedMappedRoutes(mapDescriptorValueToRoute(*desc, basePath), reqPath, &access, &logicalExpressions) {
-					return AccessWithLE{access: true}
-				}
-			}
-		case grammar.Identifiable:
-			identifiable := oi.Identifiable
-			if identifiable != nil {
-				if appendMatchedMappedRoutes(mapIdentifiableValueToRoute(*identifiable, basePath), identifiablePath, &access, &logicalExpressions) {
-					return AccessWithLE{access: true}
-				}
-			}
-		case grammar.Referable:
-			referable := oi.Referable
-			if referable != nil {
-				if appendMatchedMappedRoutes(mapReferableValueToRoute(*referable, basePath), reqPath, &access, &logicalExpressions) {
-					return AccessWithLE{access: true}
-				}
-			}
-		}
-	}
-
-	var objectLogicalExpression *grammar.LogicalExpression
-	if len(logicalExpressions) > 0 {
-		objectLogicalExpression = &grammar.LogicalExpression{
-			Or: logicalExpressions,
-		}
-	}
-	return AccessWithLE{access: access, le: objectLogicalExpression}
-}
-
-func appendMatchedMappedRoutes(routes []RouteWithFilter, reqPath string, access *bool, logicalExpressions *[]grammar.LogicalExpression) bool {
-	for _, routeWithFilter := range routes {
-		if !matchRouteANT(routeWithFilter.route, reqPath) {
+		path := requestPath
+		if object.kind == grammar.Identifiable {
+			path = identifiedPath
+		} else if scope != nil && object.kind != grammar.Route {
 			continue
 		}
-
-		if routeWithFilter.le == nil {
-			return true
+		before := len(filters)
+		if object.match(path, &filters) {
+			return AccessWithLE{access: true}
 		}
-
-		*access = true
-		*logicalExpressions = append(*logicalExpressions, *routeWithFilter.le)
+		if len(filters) > before {
+			coverages = append(coverages, object.coverages...)
+		}
 	}
+	if len(filters) == 0 {
+		return AccessWithLE{}
+	}
+	return AccessWithLE{access: true, le: &grammar.LogicalExpression{Or: filters}, coverages: coverages}
+}
 
+func (object compiledObject) match(path string, filters *[]grammar.LogicalExpression) bool {
+	for _, route := range object.routes {
+		if route.pattern.MatchString(path) {
+			if route.filter == nil {
+				return true
+			}
+			*filters = append(*filters, *route.filter)
+		}
+	}
 	return false
 }
 
-// --- HELPER ---
-
-// normalize cleans route patterns and request paths into a consistent absolute
-// form suitable for matching. "*" and "/*" are treated as wildcards.
-func normalize(p string) string {
-	if p == "" {
-		return "/"
+func mappedObjectRoutes(object grammar.ObjectItem, basePath string) []RouteWithFilter {
+	switch object.Kind {
+	case grammar.Descriptor:
+		if object.Descriptor != nil {
+			return mapDescriptorValueToRoute(*object.Descriptor, basePath)
+		}
+	case grammar.Identifiable:
+		if object.Identifiable != nil {
+			return mapIdentifiableValueToRoute(*object.Identifiable, basePath)
+		}
+	case grammar.Referable:
+		if object.Referable != nil {
+			return mapReferableValueToRoute(*object.Referable, basePath)
+		}
 	}
-	if p != "*" && !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
-	p = path.Clean(p)
-	return p
-}
-
-func matchRouteACL(pattern, userPath string) bool {
-	pat := normalize(pattern)
-	userPathNorm := normalize(userPath)
-
-	// Escape regex special chars, keep '*' for later
-	regex := regexp.QuoteMeta(pat)
-
-	// Simple ACL rule: * = .*
-	regex = strings.ReplaceAll(regex, `\*`, `.*`)
-
-	// Anchor
-	regex = "^" + regex + "$"
-
-	matched, _ := regexp.MatchString(regex, userPathNorm)
-	return matched
-}
-
-func matchRouteANT(route string, userPath string) bool {
-	userPathNorm := normalize(userPath)
-	pat := normalize(route)
-
-	// Escape regex chars first, keeping '*' as literal "\*"
-	regexPattern := regexp.QuoteMeta(pat)
-
-	// Replace ** before * (so we don't double-handle)
-	// ** -> .*
-	regexPattern = strings.ReplaceAll(regexPattern, `\*\*`, `.*`)
-	// *  -> [^/]+  (one segment, no slash)
-	regexPattern = strings.ReplaceAll(regexPattern, `\*`, `[^/]+`)
-
-	// Anchor the pattern
-	regexPattern = "^" + regexPattern + "$"
-
-	matched, _ := regexp.MatchString(regexPattern, userPathNorm)
-	return matched
+	return nil
 }

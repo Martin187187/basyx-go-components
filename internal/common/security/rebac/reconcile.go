@@ -53,36 +53,58 @@ type ReconcileReport struct {
 func (c *Coordinator) ReconcileOrphans(ctx context.Context) (ReconcileReport, error) {
 	report := ReconcileReport{}
 	err := common.ExecuteInTransaction(c.db, "REBAC-RECONCILE-STARTTX", "REBAC-RECONCILE-COMMIT", func(tx *sql.Tx) error {
-		grants, err := deleteMatching(ctx, tx, "REBAC-RECONCILE-GRANTS", dialect.Delete(grantTable).
-			Where(orphanResourceCondition(goqu.I(grantTable+".object_type"), goqu.I(grantTable+".object_uuid"))))
-		if err != nil {
+		var err error
+		if c.scopedStorage {
+			report, err = scopedOrphans(ctx, tx)
+		} else {
+			report, err = legacyOrphans(ctx, tx)
+		}
+		if err != nil || report.empty() {
 			return err
 		}
-		links, err := deleteMatching(ctx, tx, "REBAC-RECONCILE-LINKS", dialect.Delete("rebac_submodel_link").
-			Where(goqu.L("NOT ?", goqu.Exists(submodelReferenceExists("rebac_submodel_link")))))
-		if err != nil {
-			return err
-		}
-		derivations, err := deleteMatching(ctx, tx, "REBAC-RECONCILE-DERIVATIONS", dialect.Delete(derivationTable).
-			Where(goqu.Or(
-				orphanResourceCondition(goqu.I(derivationTable+".object_type"), goqu.I(derivationTable+".object_uuid")),
-				orphanResourceCondition(goqu.I(derivationTable+".source_type"), goqu.I(derivationTable+".source_uuid")),
-			)))
-		if err != nil {
-			return err
-		}
-		invitations, err := deleteMatching(ctx, tx, "REBAC-RECONCILE-INVITATIONS", dialect.Delete(invitationTable).
-			Where(orphanResourceCondition(goqu.I(invitationTable+".object_type"), goqu.I(invitationTable+".object_uuid"))))
-		if err != nil {
-			return err
-		}
-		report = ReconcileReport{OrphanGrants: grants, OrphanLinks: links, OrphanDerivations: derivations, OrphanInvitations: invitations}
-		if report.empty() {
-			return nil
+		if c.scopedStorage {
+			handled, auditErr := c.finishPendingAudit(ctx, tx)
+			if handled || auditErr != nil {
+				return auditErr
+			}
 		}
 		return c.audit(ctx, tx, AuditReconciled, auditSystemObject, report)
 	})
 	return report, err
+}
+
+func scopedOrphans(ctx context.Context, tx *sql.Tx) (ReconcileReport, error) {
+	var report ReconcileReport
+	ds := dialect.From(goqu.Func("basyx_enforcement.reconcile_relationships")).Select("grants", "links", "derivations", "invitations")
+	_, err := queryRowDataset(ctx, tx, "REBAC-RECONCILE-SCOPED", ds, &report.OrphanGrants, &report.OrphanLinks, &report.OrphanDerivations, &report.OrphanInvitations)
+	return report, err
+}
+
+func legacyOrphans(ctx context.Context, tx *sql.Tx) (ReconcileReport, error) {
+	grants, err := deleteMatching(ctx, tx, "REBAC-RECONCILE-GRANTS", dialect.Delete(grantTable).
+		Where(orphanResourceCondition(goqu.I(grantTable+".object_type"), goqu.I(grantTable+".object_uuid"))))
+	if err != nil {
+		return ReconcileReport{}, err
+	}
+	links, err := deleteMatching(ctx, tx, "REBAC-RECONCILE-LINKS", dialect.Delete("rebac_submodel_link").
+		Where(goqu.L("NOT ?", goqu.Exists(submodelReferenceExists("rebac_submodel_link")))))
+	if err != nil {
+		return ReconcileReport{}, err
+	}
+	derivations, err := deleteMatching(ctx, tx, "REBAC-RECONCILE-DERIVATIONS", dialect.Delete(derivationTable).
+		Where(goqu.Or(
+			orphanResourceCondition(goqu.I(derivationTable+".object_type"), goqu.I(derivationTable+".object_uuid")),
+			orphanResourceCondition(goqu.I(derivationTable+".source_type"), goqu.I(derivationTable+".source_uuid")),
+		)))
+	if err != nil {
+		return ReconcileReport{}, err
+	}
+	invitations, err := deleteMatching(ctx, tx, "REBAC-RECONCILE-INVITATIONS", dialect.Delete(invitationTable).
+		Where(orphanResourceCondition(goqu.I(invitationTable+".object_type"), goqu.I(invitationTable+".object_uuid"))))
+	if err != nil {
+		return ReconcileReport{}, err
+	}
+	return ReconcileReport{OrphanGrants: grants, OrphanLinks: links, OrphanDerivations: derivations, OrphanInvitations: invitations}, nil
 }
 
 func (r ReconcileReport) empty() bool {

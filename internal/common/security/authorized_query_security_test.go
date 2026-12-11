@@ -180,7 +180,7 @@ func TestGrantFormulaAndFilterRemainInTheSameAlternative(t *testing.T) {
 	guard, _, guarded, err := compileConditionVisibilityGuard(view, SemanticAccessTarget{
 		Resource: SemanticResourceSM,
 		Field:    field,
-	})
+	}, viewFormulaScope{resource: SemanticResourceSM})
 	if err != nil {
 		t.Fatalf("compile alternative guard: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestUnrestrictedAlternativeIsNotNarrowedByRestrictedAlternative(t *testing.
 	guard, _, _, err := compileConditionVisibilityGuard(view, SemanticAccessTarget{
 		Resource: SemanticResourceSM,
 		Field:    field,
-	})
+	}, viewFormulaScope{resource: SemanticResourceSM})
 	if err != nil {
 		t.Fatalf("compile alternative union: %v", err)
 	}
@@ -459,7 +459,7 @@ func TestGenericSMEFragmentMaskProtectsPathSpecificCallerField(t *testing.T) {
 			"$sme#value": NewFragmentFilterPredicate(boolExpression(false), false),
 		}},
 	}
-	guard, _, guarded, err := compileConditionVisibilityGuard(view, target)
+	guard, _, guarded, err := compileConditionVisibilityGuard(view, target, viewFormulaScope{resource: target.Resource})
 	if err != nil {
 		t.Fatalf("compile visibility guard: %v", err)
 	}
@@ -489,7 +489,7 @@ func TestStructuralSMEMaskProtectsDescendantCallerField(t *testing.T) {
 			"$sme.NewTestList": NewFragmentFilterPredicate(boolExpression(false), false),
 		}},
 	}
-	guard, _, guarded, err := compileConditionVisibilityGuard(view, target)
+	guard, _, guarded, err := compileConditionVisibilityGuard(view, target, viewFormulaScope{resource: target.Resource})
 	if err != nil {
 		t.Fatalf("compile structural SME visibility guard: %v", err)
 	}
@@ -502,6 +502,42 @@ func TestStructuralSMEMaskProtectsDescendantCallerField(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(sql), "false") {
 		t.Fatalf("expected denying structural visibility guard, got:\n%s", sql)
+	}
+}
+
+func TestConditionOperandUsesStoredSMEValueProjection(t *testing.T) {
+	t.Parallel()
+
+	for _, field := range []string{"value", "valueType", "language"} {
+		fragment := grammar.FragmentStringPattern("$sme.List[0]#" + field)
+		view := SemanticAccessView{
+			resource: SemanticResourceSME,
+			decision: AccessViewRestricted,
+			alternatives: []CompiledGrantAlternative{{
+				formula: boolExpression(true),
+				filters: FragmentFilters{fragment: NewFragmentFilterPredicate(boolExpression(false), false)},
+			}},
+		}
+		for _, tc := range []struct {
+			operand grammar.ModelStringPattern
+			masked  bool
+		}{
+			{"$sme.List[0]#value", true},
+			{"$sme.List[0]#valueType", true},
+			{"$sme.List[0]#language", true},
+			{"$sme.List[0]#semanticId", false},
+			{"$sme.List[1]#value", false},
+		} {
+			target := SemanticAccessTarget{Resource: SemanticResourceSME, Field: tc.operand}
+			guard, _, _, err := compileConditionVisibilityGuard(view, target, viewFormulaScope{resource: target.Resource})
+			if err != nil {
+				t.Fatalf("compile %s for %s: %v", fragment, tc.operand, err)
+			}
+			sql, _, err := goqu.Dialect("postgres").Select(guard).ToSQL()
+			if err != nil || strings.Contains(sql, "FALSE::boolean") != tc.masked {
+				t.Fatalf("%s observing %s: expected masked=%t, got %s (%v)", fragment, tc.operand, tc.masked, sql, err)
+			}
+		}
 	}
 }
 
@@ -744,16 +780,6 @@ func TestSemanticPolicyRoutesAgreeWithDirectAuthorizationUnderBasePath(t *testin
 		{"/api", "/api/submodels/*", false},
 		{"/sub", "/sub/submodels/*", false},
 		{"/sub", "/*", true},
-		{"/api", "/../submodels/*", false},
-		{"/api", "../submodels/*", false},
-		{"/api", "/./../submodels/*", false},
-		{"/api/v1", "/../submodels/*", false},
-		{"/api", "/../api2/submodels/*", false},
-		{"/api", "/../api/submodels/*", true},
-		{"/api/v1", "/../v1/submodels/*", true},
-		{"/api", "/temporary/../submodels/*", true},
-		{"", "/../submodels/*", true},
-		{"/", "../submodels/*", true},
 	} {
 		t.Run(test.basePath+test.route, func(t *testing.T) {
 			t.Parallel()
@@ -775,24 +801,57 @@ func TestSemanticPolicyRoutesAgreeWithDirectAuthorizationUnderBasePath(t *testin
 	}
 }
 
+func TestRoutesWithDotSegmentsAreRejectedForBothConsumers(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		basePath string
+		route    string
+	}{
+		{"/api", "/../submodels/*"},
+		{"/api", "../submodels/*"},
+		{"/api", "/./../submodels/*"},
+		{"/api/v1", "/../submodels/*"},
+		{"/api", "/../api/submodels/*"},
+		{"/api", "/temporary/../submodels/*"},
+		{"", "/../submodels/*"},
+		{"/", "../submodels/*"},
+		{"", "/submodels/./*"},
+	} {
+		t.Run(test.basePath+test.route, func(t *testing.T) {
+			t.Parallel()
+			if _, err := parseSemanticRouteTestModel(test.route, test.basePath); err == nil {
+				t.Fatalf("route %q with dot segments was accepted", test.route)
+			}
+		})
+	}
+}
+
 func semanticRouteTestSessionWithBasePath(t *testing.T, route string, basePath string) *AuthorizationSession {
 	t.Helper()
 
+	model, err := parseSemanticRouteTestModel(route, basePath)
+	if err != nil {
+		t.Fatalf("parse semantic route policy: %v", err)
+	}
+	return newAuthorizationSession(model, Claims{"role": "viewer"}, nil, grammar.DefaultSimplifyOptions())
+}
+
+func parseSemanticRouteTestModel(route string, basePath string) (*AccessModel, error) {
 	router := chi.NewRouter()
 	router.Get("/submodels/{submodelIdentifier}", func(http.ResponseWriter, *http.Request) {})
-	model, err := ParseAccessModel([]byte(`{
+	routeJSON, err := json.Marshal(route)
+	if err != nil {
+		return nil, err
+	}
+	return ParseAccessModel([]byte(`{
 		"AllAccessPermissionRules": {
 			"DEFATTRIBUTES": [{"name":"role","attributes":[{"CLAIM":"role"}]}],
-			"DEFOBJECTS": [{"name":"route","objects":[{"ROUTE":"`+route+`"}]}],
+			"DEFOBJECTS": [{"name":"route","objects":[{"ROUTE":`+string(routeJSON)+`}]}],
 			"DEFACLS": [{"name":"read","acl":{"USEATTRIBUTES":"role","RIGHTS":["READ"],"ACCESS":"ALLOW"}}],
 			"DEFFORMULAS": [{"name":"viewer","formula":{"$eq":[{"$attribute":{"CLAIM":"role"}},{"$strVal":"viewer"}]}}],
 			"rules": [{"USEACL":"read","USEOBJECTS":["route"],"USEFORMULA":"viewer"}]
 		}
 	}`), router, basePath)
-	if err != nil {
-		t.Fatalf("parse semantic route policy: %v", err)
-	}
-	return newAuthorizationSession(model, Claims{"role": "viewer"}, nil, grammar.DefaultSimplifyOptions())
 }
 
 func TestAuthorizationSessionPinsClaimsGlobalsAndPolicy(t *testing.T) {

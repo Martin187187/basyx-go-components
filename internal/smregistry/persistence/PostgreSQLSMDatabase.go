@@ -37,33 +37,17 @@ import (
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/descriptors"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/history"
 	"github.com/eclipse-basyx/basyx-go-components/internal/common/model"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/model/grammar"
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
+	"github.com/eclipse-basyx/basyx-go-components/internal/common/security/dbpolicy"
 )
 
 // PostgreSQLSMDatabase provides PostgreSQL-based persistence for the Submodel Registry Service.
 type PostgreSQLSMDatabase struct {
-	writerDB *sql.DB
-	readerDB *sql.DB
-}
-
-// NewPostgreSQLSMBackend creates and initializes a new PostgreSQL Submodel Registry database backend.
-func NewPostgreSQLSMBackend(
-	dsn string,
-	maxOpenConns int32,
-	maxIdleConns int,
-	connMaxLifetimeMinutes int,
-	_ bool,
-) (*PostgreSQLSMDatabase, error) {
-	db, err := common.NewDatabaseConnectionWithConfig(dsn, common.PostgresConfig{
-		MaxOpenConnections:     int(maxOpenConns),
-		MaxIdleConnections:     maxIdleConns,
-		ConnMaxLifetimeMinutes: connMaxLifetimeMinutes,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return NewPostgreSQLSMBackendFromDB(db)
+	writerDB        *sql.DB
+	readerDB        *sql.DB
+	protectedReader *dbpolicy.Reader
+	protectedWriter *dbpolicy.Writer
 }
 
 // NewPostgreSQLSMBackendFromDB creates a new backend instance from an existing DB pool.
@@ -108,6 +92,9 @@ func (p *PostgreSQLSMDatabase) ListSubmodelDescriptors(
 	createdFrom time.Time,
 	updatedFrom time.Time,
 ) ([]model.SubmodelDescriptor, string, error) {
+	if p.UsesProtectedReader() {
+		return p.listProtectedDescriptors(ctx, limit, cursor, createdFrom, updatedFrom)
+	}
 	var result []model.SubmodelDescriptor
 	var nextCursor string
 	err := common.ExecuteInReadTransaction(ctx, p.readDB(ctx), "SMREG-LISTSMDESC-STARTTX", "SMREG-LISTSMDESC-COMMITTX", func(tx *sql.Tx) error {
@@ -116,6 +103,14 @@ func (p *PostgreSQLSMDatabase) ListSubmodelDescriptors(
 		return txErr
 	})
 	return result, nextCursor, err
+}
+
+// UsesProtectedReader reports whether this Registry uses the signed database reader.
+func (p *PostgreSQLSMDatabase) UsesProtectedReader() bool { return p.protectedReader != nil }
+
+// GetProtectedIdentifierPage reads global descriptor identifiers matching the signed query.
+func (p *PostgreSQLSMDatabase) GetProtectedIdentifierPage(ctx context.Context, limit int32, cursor string, query grammar.Query) ([]string, string, error) {
+	return p.protectedReader.ReadIdentifiers(ctx, p.writerDB, auth.SubmodelDescriptorQueryPattern, query, limit, cursor)
 }
 
 // ListSubmodelDescriptorIdentifiers lists the identifiers of the visible global Submodel Descriptors.
@@ -176,6 +171,9 @@ func (p *PostgreSQLSMDatabase) InsertSubmodelDescriptor(
 	ctx context.Context,
 	submodel model.SubmodelDescriptor,
 ) (model.SubmodelDescriptor, error) {
+	if p.UsesProtectedWriter() {
+		return p.createProtectedDescriptor(ctx, submodel)
+	}
 	var result model.SubmodelDescriptor
 	err := common.ExecuteInTransaction(p.writerDB, "SMREG-INSERTSMDESC-STARTTX", "SMREG-INSERTSMDESC-COMMITTX", func(tx *sql.Tx) error {
 		if lockErr := history.LockMutationTx(ctx, tx, history.TableSubmodelDescriptor, submodel.Id); lockErr != nil {
@@ -485,11 +483,19 @@ func buildSubmodelDescriptorUpsertLockSQL(submodelID string) (string, []any, err
 		ToSQL()
 }
 
+// SetProtectedReader routes point reads through a scope-bound database credential.
+func (p *PostgreSQLSMDatabase) SetProtectedReader(reader *dbpolicy.Reader) {
+	p.protectedReader = reader
+}
+
 // GetSubmodelDescriptorByID returns a global Submodel Descriptor by its id.
 func (p *PostgreSQLSMDatabase) GetSubmodelDescriptorByID(
 	ctx context.Context,
 	submodelID string,
 ) (model.SubmodelDescriptor, error) {
+	if p.protectedReader != nil {
+		return p.readProtectedDescriptor(ctx, submodelID)
+	}
 	var result model.SubmodelDescriptor
 	err := common.ExecuteInReadTransaction(ctx, p.readDB(ctx), "SMREG-GETSMDESC-STARTTX", "SMREG-GETSMDESC-COMMITTX", func(tx *sql.Tx) error {
 		var txErr error
@@ -517,6 +523,16 @@ func (p *PostgreSQLSMDatabase) DeleteSubmodelDescriptorByID(
 	ctx context.Context,
 	submodelID string,
 ) error {
+	if p.protectedWriter != nil {
+		if history.MutationRecordingEnabled() {
+			return common.NewErrServiceUnavailable("SMREG-PROTECTEDDELETE-PROFILE a qualified recording profile is required")
+		}
+		err := p.protectedWriter.DeleteResource(ctx, dbpolicy.SubmodelDescriptorCollection, submodelID)
+		if common.IsErrNotFound(err) {
+			return common.NewErrNotFound("Submodel Descriptor not found")
+		}
+		return err
+	}
 	return common.ExecuteInTransaction(p.writerDB, "SMREG-DELSMDESC-STARTTX", "SMREG-DELSMDESC-COMMITTX", func(tx *sql.Tx) error {
 		if !history.MutationRecordingEnabled() && descriptors.CanSkipDeleteReadback(ctx) {
 			return descriptors.DeleteSubmodelDescriptorByIDTx(ctx, tx, submodelID)

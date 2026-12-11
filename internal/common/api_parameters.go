@@ -141,6 +141,17 @@ func APIIdentifierQueryResponse(identifiers []string, nextCursor string) model.I
 	return model.Response(http.StatusOK, APIIdentifierQueryResult{PagingMetadata: metadata, Result: identifiers})
 }
 
+// ProtectedIdentifierQueryResponse maps a fixed database page to the existing public query contract.
+func ProtectedIdentifierQueryResponse(component, operation string, identifiers []string, next string, err error) (model.ImplResponse, error) {
+	if IsErrServiceUnavailable(err) {
+		return NewErrorResponse(err, http.StatusServiceUnavailable, component, operation, "ProtectedQuery"), nil
+	}
+	if err != nil {
+		return NewErrorResponse(err, http.StatusInternalServerError, component, operation, "ProtectedQuery"), err
+	}
+	return APIIdentifierQueryResponse(identifiers, next), nil
+}
+
 // DecodeAPIReference validates a JSON Reference filter and its encoded length.
 func DecodeAPIReference(encoded string, maxLength int) (types.IReference, error) {
 	if maxLength > 0 && len(encoded) > maxLength {

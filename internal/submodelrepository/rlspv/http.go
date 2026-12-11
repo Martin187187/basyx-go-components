@@ -33,7 +33,6 @@ import (
 	"math"
 	"net/http"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 
 	auth "github.com/eclipse-basyx/basyx-go-components/internal/common/security"
@@ -80,20 +79,17 @@ func (h readHandler) listElements(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h readHandler) getElement(w http.ResponseWriter, r *http.Request) {
-	submodel, err := h.submodel(r)
+	id, err := unfilteredSubmodelID(r)
 	if err != nil {
 		respond(w, r, nil, err)
 		return
 	}
-	result, err := elementByPath(submodel.Elements, chi.URLParam(r, "idShortPath"))
+	result, err := h.store.GetElement(r.Context(), id, chi.URLParam(r, "idShortPath"))
 	respond(w, r, result, err)
 }
 
 func (h readHandler) submodel(r *http.Request) (Submodel, error) {
-	if len(r.URL.Query()) != 0 {
-		return Submodel{}, errBadRequest
-	}
-	id, err := requestSubmodelID(r)
+	id, err := unfilteredSubmodelID(r)
 	if err != nil {
 		return Submodel{}, err
 	}
@@ -152,35 +148,11 @@ func parseFilter(r *http.Request) (Filter, error) {
 	return filter, nil
 }
 
-func elementByPath(nodes []*Node, path string) (*Node, error) {
-	parts := strings.Split(path, ".")
-	if path == "" || len(path) > 2048 || len(parts) > 32 {
-		return nil, errBadRequest
+func unfilteredSubmodelID(r *http.Request) (string, error) {
+	if len(r.URL.Query()) != 0 {
+		return "", errBadRequest
 	}
-	for index, part := range parts {
-		node := nodeByName(nodes, part)
-		if node == nil {
-			return nil, ErrNotFound
-		}
-		if index == len(parts)-1 {
-			return node, nil
-		}
-		children, ok := node.Value.([]*Node)
-		if !ok {
-			return nil, ErrNotFound
-		}
-		nodes = children
-	}
-	return nil, ErrNotFound
-}
-
-func nodeByName(nodes []*Node, name string) *Node {
-	for _, node := range nodes {
-		if node.IDShort == name {
-			return node
-		}
-	}
-	return nil
+	return requestSubmodelID(r)
 }
 
 func page(result any) map[string]any {

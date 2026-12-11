@@ -182,9 +182,10 @@ type ValidationResult struct {
 }
 
 type activePolicy struct {
-	version PolicyVersion
-	rules   []PolicyRule
-	model   *auth.AccessModel
+	observed time.Time
+	version  PolicyVersion
+	rules    []PolicyRule
+	model    *auth.AccessModel
 }
 
 type auditActor struct {

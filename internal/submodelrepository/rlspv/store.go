@@ -23,7 +23,7 @@
 * SPDX-License-Identifier: MIT
 ******************************************************************************/
 
-// Package rlspv implements the opt-in PostgreSQL authorization read slice.
+// Package rlspv implements the fixed-policy reader used by the BaSyxRLSPVExample.
 package rlspv
 
 import (
